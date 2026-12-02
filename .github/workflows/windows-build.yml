@@ -190,6 +190,14 @@ jobs:
               Write-Host "Removed $forbidden deployed by windeployqt"
             }
           }
+          # CertiFried build: veyra_qml_ui links the runner's OpenSSL (C:\Program Files\OpenSSL, found by find_package,
+          # dynamic) - ship its libcrypto, or the program cannot load (the official package links OpenSSL statically)
+          $osslDir = 'C:\Program Files\OpenSSL'
+          $ossl = Join-Path $osslDir 'bin\libcrypto-3-x64.dll'
+          if (!(Test-Path -LiteralPath $ossl)) { throw "libcrypto-3-x64.dll not found at $ossl" }
+          Copy-Item -LiteralPath $ossl $stage
+          foreach ($lic in 'license.txt', 'LICENSE.txt') { if (Test-Path -LiteralPath (Join-Path $osslDir $lic)) { Copy-Item -LiteralPath (Join-Path $osslDir $lic) "$stage\licenses\OpenSSL-LICENSE.txt"; break } }
+          Write-Host "Copied libcrypto-3-x64.dll from $osslDir"
           $qmlModules = 'qml/QtCore/qmldir', 'qml/QtCore/qtqmlcoreplugin.dll',
                         'qml/QtQuick/Dialogs/qmldir', 'qml/QtQuick/Dialogs/qtquickdialogsplugin.dll'
           foreach ($file in $qmlModules) {

@@ -234,6 +234,7 @@ struct QmlPlayerBridge::Impl {
     // revisions, so an unchanged snapshot costs one comparison per tick.
     engine::PlayerSnapshot snapshot;
     uint64_t publishedRevision = 0;
+    uint64_t virtualCameraRestoredSession = 0;   // CertiFried build: the session the remembered camera was restored for
     bool haveSnapshot = false;
     bool openingSource = false;
     uint64_t openingSessionId = 0;

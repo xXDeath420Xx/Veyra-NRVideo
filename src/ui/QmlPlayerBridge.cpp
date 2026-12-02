@@ -433,6 +433,14 @@ QmlPlayerBridge::QmlPlayerBridge(engine::EngineController& engine, std::filesyst
         if(wasXeSSSrRestricted!=(impl_->snapshot.running&&(impl_->snapshot.image||impl_->snapshot.capture)))
             emit effectCapabilitiesChanged();
         if(wasSession!=impl_->snapshot.sessionId||oldSourceAspect!=sourceAspect())emit compareChanged();
+        // CertiFried build (2026-12-02): the virtual camera was on last time, so switch it back on once per session, after
+        // the session is running (Veyra did not keep it: after "Automatically resume on startup" it had to be clicked again).
+        if (impl_->snapshot.running && impl_->snapshot.sessionId != 0 && impl_->snapshot.sessionId != impl_->virtualCameraRestoredSession
+            && impl_->prefBool("virtualCameraRemember", false) && !virtualCameraEnabled()) {
+            impl_->virtualCameraRestoredSession = impl_->snapshot.sessionId;
+            veyra::log::info("virtual-camera", std::format("remembered: switching it back on session={}", impl_->snapshot.sessionId));
+            setVirtualCameraEnabled(true);
+        }
         // Live recording state: the recorder owns the files, this side shows them.
         {
             pollVirtualCamera();

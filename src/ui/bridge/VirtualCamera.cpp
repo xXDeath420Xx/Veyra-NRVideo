@@ -26,6 +26,8 @@ void QmlPlayerBridge::setVirtualCameraEnabled(bool enabled){
         const auto previousError=impl_->virtualCameraState.value("error").toString();
         if(enabled)impl_->engine.setVirtualCameraIncludeOverlays(impl_->prefBool("virtualCameraSubtitles",true));
         if(impl_->engine.setVirtualCamera(enabled,uint32_t(virtualCameraFps()),error)){
+            // CertiFried build: remembered, so the next session (e.g. "Automatically resume on startup") turns it back on
+            if(impl_->prefBool("virtualCameraRemember",false)!=enabled)setPreference(QStringLiteral("virtualCameraRemember"),enabled);
             if(enabled&&!before)emit notice(tr("虚拟摄像机已启用，在直播软件中选择 Veyra Virtual Camera"),false);
             pollVirtualCamera();
             if(!enabled||!virtualCameraEnabled()){

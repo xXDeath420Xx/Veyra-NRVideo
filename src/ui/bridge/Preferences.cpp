@@ -420,7 +420,9 @@ bool QmlPlayerBridge::setPreference(const QString& key, const QVariant& value) {
                                    "sourcePresetMemory", "playlistPinned", "fgBorderGuard", "fgAntiFlicker", "amdFlowPyramid", "amdFlowObject",
                                    "vfgPerfOptimized", "fsr4Win10Unlock", "autoWindowsHdr", "proMetersCollapsed",
                                    // Node canvas: left-drag pan for a keyboard or trackpad with no middle button.
-                                   "nodeHandPan"};
+                                   "nodeHandPan",
+                                   // CertiFried build (2026-12-02): the virtual camera is switched back on when a session starts
+                                   "virtualCameraRemember"};
     QVariant stored;
     if (ranges.contains(key)) {
         bool ok = false; const int n = value.toInt(&ok);

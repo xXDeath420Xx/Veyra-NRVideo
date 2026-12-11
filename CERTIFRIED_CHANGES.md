@@ -10,3 +10,11 @@ THIRD_PARTY_NOTICES.md).
   `virtualCameraRemember`), and when a session starts running with it remembered on (for example after
   "Automatically resume on startup"), it is switched back on once for that session. Files: `src/ui/bridge/Preferences.cpp`,
   `src/ui/bridge/VirtualCamera.cpp`, `src/ui/QmlPlayerBridge.cpp`, `src/ui/QmlPlayerBridge_p.h`.
+- 2026-12-11: shared-texture output for the CertiFried Studio source. Every presented frame (generated frames too)
+  is copied into three named shared D3D12 textures with a named shared fence and a named shared-memory header
+  (`Local\CertiFriedVeyra*-<session>`), which a D3D11 OBS source in another process reads. Frames that are not
+  R8G8B8A8 are converted to SDR R8G8B8A8 (HDR scaled to 203-nit white and clamped, no tone-mapping curve). Off
+  unless `EngineController::setSharedOutput` turns it on. Files: `include/veyra/engine/SharedFrameHeader.h`,
+  `include/veyra/engine/SharedTextureOutput.h`, `src/engine/SharedTextureOutput.cpp`, `shaders/SharedOutputRgba8.hlsl`,
+  `tests/unit/SharedTextureOutputTests.cpp`, `include/veyra/engine/EngineController.h`, `src/engine/EngineController.cpp`,
+  `CMakeLists.txt`, `.github/workflows/windows-build.yml`.

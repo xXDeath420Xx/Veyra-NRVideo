@@ -478,6 +478,16 @@ veyra_add_compute_shader(veyra_shader_rife_unpack RifeUnpack)
 veyra_add_compute_shader(veyra_shader_rife_shot_change RifeShotChange)
 veyra_add_compute_shader(veyra_shader_rgb_nv12 RgbToNv12)
 veyra_add_compute_shader(veyra_shader_virtual_camera_nv12 VirtualCameraNv12)
+# CertiFried build: shared-texture output for the CertiFried Studio source
+# (SharedTextureOutput). Its test needs only D3D12/D3D11 and veyra_base, so it
+# builds in every configuration and runs on WARP.
+veyra_add_compute_shader(veyra_shader_shared_output_rgba8 SharedOutputRgba8)
+add_executable(veyra_shared_output_tests tests/unit/SharedTextureOutputTests.cpp src/engine/SharedTextureOutput.cpp)
+target_compile_features(veyra_shared_output_tests PRIVATE cxx_std_20)
+target_link_libraries(veyra_shared_output_tests PRIVATE veyra_base d3d12 d3d11 dxgi dxguid)
+add_dependencies(veyra_shared_output_tests veyra_shader_shared_output_rgba8)
+veyra_apply_warnings(veyra_shared_output_tests)
+add_test(NAME veyra_shared_output COMMAND veyra_shared_output_tests)
 
 # ---------------------------------------------------------------------------
 # veyra_parity: RenoDX-equivalent codec reference (CPU golden + shaders later).
@@ -1899,12 +1909,13 @@ add_executable(veyra_sr_reconstruction_tests tests/integration/SrReconstructionT
   endif()
   target_compile_features(veyra_engine PUBLIC cxx_std_20)
   target_sources(veyra_engine PRIVATE src/engine/VirtualCamera.cpp src/virtualcam/CameraRegistration.cpp)
+  target_sources(veyra_engine PRIVATE src/engine/SharedTextureOutput.cpp)
   target_link_libraries(veyra_engine PUBLIC veyra_virtualcam_transport advapi32)
   # On-screen text for live translation: OCR reading logic (portable, ported from
   # VI Translator, MIT) and the Windows OCR reader of the presented picture.
   target_sources(veyra_engine PRIVATE src/engine/ScreenText.cpp src/engine/ScreenTextCapture.cpp)
   target_link_libraries(veyra_engine PRIVATE windowsapp)
-  add_dependencies(veyra_engine veyra_shader_virtual_camera_nv12)
+  add_dependencies(veyra_engine veyra_shader_virtual_camera_nv12 veyra_shader_shared_output_rgba8)
   target_compile_options(veyra_engine PRIVATE /utf-8)
   target_compile_definitions(veyra_engine PUBLIC VEYRA_PROJECT_ROOT="${CMAKE_CURRENT_SOURCE_DIR}" VEYRA_SHADER_DIR="${CMAKE_BINARY_DIR}/shaders")
   target_link_libraries(veyra_engine PUBLIC veyra_pipeline veyra_sources veyra_sinks veyra_ngx veyra_nvof)

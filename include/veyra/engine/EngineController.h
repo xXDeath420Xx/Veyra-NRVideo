@@ -32,6 +32,7 @@
 #include "veyra/engine/ExportOptions.h"
 #include "veyra/engine/LiveRecorder.h"
 #include "veyra/engine/VirtualCamera.h"
+#include "veyra/engine/SharedTextureOutput.h"
 #include "veyra/engine/ScreenTextCapture.h"
 #include "veyra/engine/ConsoleAimReadback.h"
 #include "veyra/engine/DisplayStateService.h"
@@ -341,6 +342,12 @@ public:
     bool uninstallVirtualCamera(std::wstring& error);
     bool installVirtualCamera(std::wstring& error);
     VirtualCameraStatus virtualCameraSnapshot()const;
+    // CertiFried build: every presented frame to the CertiFried Studio source in
+    // another process (SharedTextureOutput.h). session: the 16-hex id of its named
+    // objects. Any thread.
+    bool setSharedOutput(bool enabled,const std::wstring& session,std::wstring& error);
+    void setSharedOutputStatus(uint32_t status,std::string_view text);
+    SharedOutputStatus sharedOutputSnapshot()const;
     // On-screen text for live translation (ScreenTextCapture.h): while enabled, a
     // region of the presented picture is read by Windows OCR a few times a second.
     // Any thread.
@@ -400,7 +407,9 @@ private:
     PresentCaptureFanout recordingCaptures_{*recorder_,*replay_};
     std::unique_ptr<VirtualCamera> virtualCamera_=std::make_unique<VirtualCamera>();
     std::unique_ptr<ScreenTextCapture> screenText_=std::make_unique<ScreenTextCapture>();
-    PresentCaptureFanout outputCaptures_{*virtualCamera_,*screenText_};
+    std::unique_ptr<SharedTextureOutput> sharedOutput_=std::make_unique<SharedTextureOutput>();
+    PresentCaptureFanout publishedCaptures_{*virtualCamera_,*sharedOutput_};
+    PresentCaptureFanout outputCaptures_{publishedCaptures_,*screenText_};
     ConsoleAimReadback aimReadback_;
     PresentCaptureFanout observedCaptures_{outputCaptures_,aimReadback_};
     PresentCaptureFanout captures_{recordingCaptures_,observedCaptures_};

@@ -154,6 +154,14 @@ jobs:
           $shaders = ninja -C C:\b -t targets all | ForEach-Object { ($_ -split ':')[0] } | Where-Object { $_ -match '^veyra_shader_' } | Sort-Object -Unique
           if ($shaders) { cmake --build C:\b --parallel --target @shaders }
 
+      # CertiFried build: the shared-texture output (SharedTextureOutput) against a D3D11
+      # consumer on WARP; the runner has no GPU.
+      - name: Shared-texture output tests (WARP)
+        run: |
+          cmake --build C:\b --parallel --target veyra_shared_output_tests
+          Push-Location C:\b
+          try { .\veyra_shared_output_tests.exe --warp } finally { Pop-Location }
+
       - name: Stage portable package
         run: |
           $name = "Veyra-$($env:GITHUB_SHA.Substring(0, 10))-win64-ci-no-gpu-runtimes"

@@ -41,3 +41,12 @@ THIRD_PARTY_NOTICES.md).
   `apps/veyra-headless/HeadlessControl.cpp`, `tests/unit/HeadlessControlTests.cpp`,
   `tests/integration/HeadlessTests.cpp`, `include/veyra/gfx/D3D12DeviceContext.h`, `src/gfx/D3D12DeviceContext.cpp`,
   `CMakeLists.txt`, `.github/workflows/windows-build.yml`.
+- 2026-12-11: upstream watcher, `.github/workflows/certifried-veyra-watch.yaml` (daily and on demand). `CERTIFRIED_BASE`
+  holds the upstream release tag this branch is based on (it is `v2.2.2`, the newest release published before the fork
+  point; the fork is not on a release tag, and upstream's release tags are not ancestors of the code they ship, so
+  `git describe` cannot say). The workflow compares it with upstream's latest release (read only); when upstream is newer
+  it rebases `certifried` onto that tag in `sync/<tag>` (setting `CERTIFRIED_BASE`), opens an issue and stops on a
+  conflict, otherwise runs `windows-build.yml` on the branch (build, headless and shared-output tests) and on green
+  publishes the prerelease `certifried-<tag>-<n>` (portable zip and `SHA256SUMS`). Merging `sync/<tag>` into `certifried`
+  stays manual. It never pushes to or opens anything on upstream. Pushing workflow files needs the repository secret
+  `VEYRA_SYNC_TOKEN`; a manual run has a `dry_run` input that only reports.

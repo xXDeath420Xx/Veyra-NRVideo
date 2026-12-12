@@ -1,0 +1,235 @@
+name: CertiFried Veyra upstream watch
+
+# CertiFried build: watches Likely7/Veyra-NRVideo for a new release and keeps the `certifried` branch moving with it.
+#
+# How "the release certifried is based on" is recorded: the file CERTIFRIED_BASE at the root of the `certifried` branch holds
+# one upstream release tag (for example v2.2.5). It is the only record: `git describe` cannot be used because upstream's
+# release tags sit on merge commits of a separate line of history, so most of them are not ancestors of the code they ship.
+# The watcher compares it to the latest upstream release (`gh release view -R Likely7/Veyra-NRVideo`, the one marked Latest;
+# the "-sources" source-code releases are never "latest").
+#
+# When upstream is newer: sync/<tag> is made from `certifried`, rebased onto the upstream tag, CERTIFRIED_BASE is set to the
+# tag, and the branch is pushed. A conflict opens an issue (with the conflicting files) and stops. Otherwise windows-build.yml
+# (build, headless tests, shared-output tests, shipped-exe checks) runs on the branch, and on green a fork PRERELEASE
+# certifried-<tag>-<n> is published with the portable zip and SHA256SUMS. Merging sync/<tag> into `certifried` stays a human
+# step (a fast-forward also carries the new CERTIFRIED_BASE).
+#
+# Nothing here writes to upstream: upstream is only read, over its public API and a public fetch.
+#
+# Secrets: pushing a branch whose commits touch .github/workflows is refused for the built-in GITHUB_TOKEN. Add a repository
+# secret VEYRA_SYNC_TOKEN (a fine-grained token for this repository: Contents read/write, Workflows read/write, Issues
+# read/write) so the sync job can push; without it the job opens an issue saying so. Scheduled runs only fire from the
+# default branch of the repository.
+
+on:
+  schedule:
+    - cron: '17 5 * * *'
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: 'Only report what would happen (no branch, no build, no release)'
+        type: boolean
+        default: true
+      base_override:
+        description: 'Treat this tag as the base instead of CERTIFRIED_BASE (testing)'
+        type: string
+        default: ''
+
+permissions: {}
+
+concurrency:
+  group: certifried-veyra-watch
+  cancel-in-progress: false
+
+env:
+  UPSTREAM: Likely7/Veyra-NRVideo
+
+jobs:
+  detect:
+    if: github.repository_owner == 'xXDeath420Xx'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    outputs:
+      newer: ${{ steps.cmp.outputs.newer }}
+      latest: ${{ steps.cmp.outputs.latest }}
+      base: ${{ steps.cmp.outputs.base }}
+      busy: ${{ steps.cmp.outputs.busy }}
+    steps:
+      - uses: actions/checkout@1af3b93b6815bc44a9784bd300feb67ff0d1eeb3 # v6.0.0
+        with:
+          persist-credentials: false
+      - name: Compare the recorded base with the latest upstream release
+        id: cmp
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BASE_OVERRIDE: ${{ inputs.base_override }}
+        run: |
+          set -euo pipefail
+          latest=$(gh release view -R "$UPSTREAM" --json tagName --jq .tagName)
+          case "$latest" in v[0-9]*.[0-9]*.[0-9]*) ;; *) echo "::error::unexpected upstream release tag '$latest'"; exit 1;; esac
+          base="$BASE_OVERRIDE"
+          if [ -z "$base" ]; then
+            # the recorded base lives on the certifried branch; before that branch has the file, use this checkout's copy
+            base=$(git show origin/certifried:CERTIFRIED_BASE 2>/dev/null || true)
+            if [ -z "$base" ]; then
+              git fetch --no-tags --depth=1 origin certifried 2>/dev/null && base=$(git show FETCH_HEAD:CERTIFRIED_BASE 2>/dev/null || true)
+            fi
+            [ -n "$base" ] || base=$(cat CERTIFRIED_BASE 2>/dev/null || true)
+          fi
+          base=$(echo "$base" | tr -d '[:space:]')
+          [ -n "$base" ] || { echo "::error::no CERTIFRIED_BASE found"; exit 1; }
+          newer=false
+          if [ "$latest" != "$base" ] && [ "$(printf '%s\n%s\n' "$base" "$latest" | sort -V | tail -1)" = "$latest" ]; then newer=true; fi
+          busy=false
+          if [ "$newer" = true ] && git ls-remote --exit-code --heads origin "sync/$latest" >/dev/null 2>&1; then busy=true; fi
+          {
+            echo "latest=$latest"; echo "base=$base"; echo "newer=$newer"; echo "busy=$busy"
+          } >> "$GITHUB_OUTPUT"
+          {
+            echo "### Veyra upstream watch"
+            echo "- upstream latest release: \`$latest\`"
+            echo "- certifried base: \`$base\`"
+            if [ "$newer" = true ]; then
+              echo "- **upstream is newer**"
+              [ "$busy" = true ] && echo "- sync/$latest already exists on the fork: nothing to start"
+            else
+              echo "- up to date"
+            fi
+            [ "${{ github.event_name }}" = workflow_dispatch ] && echo "- dry run: ${{ inputs.dry_run }}"
+          } >> "$GITHUB_STEP_SUMMARY"
+          echo "latest=$latest base=$base newer=$newer busy=$busy"
+
+  sync:
+    needs: detect
+    if: needs.detect.outputs.newer == 'true' && needs.detect.outputs.busy != 'true' && !inputs.dry_run
+    runs-on: ubuntu-latest
+    timeout-minutes: 340
+    permissions:
+      contents: write   # push sync/<tag>
+      issues: write     # conflict / failure issues
+      actions: write    # dispatch windows-build.yml when the push did not start it
+    outputs:
+      result: ${{ steps.run.outputs.result }}
+      sha: ${{ steps.run.outputs.sha }}
+      run_id: ${{ steps.run.outputs.run_id }}
+    steps:
+      - uses: actions/checkout@1af3b93b6815bc44a9784bd300feb67ff0d1eeb3 # v6.0.0
+        with:
+          ref: certifried
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Rebase certifried onto the upstream tag and build it
+        id: run
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PUSH_TOKEN: ${{ secrets.VEYRA_SYNC_TOKEN || github.token }}
+          HAVE_PAT: ${{ secrets.VEYRA_SYNC_TOKEN != '' }}
+          TAG: ${{ needs.detect.outputs.latest }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          branch="sync/$TAG"
+          git fetch --no-tags "https://github.com/$UPSTREAM.git" "refs/tags/$TAG:refs/upstream-tags/$TAG"
+          git rev-parse --verify -q "refs/upstream-tags/$TAG^{commit}" >/dev/null
+          git checkout -B "$branch" certifried
+
+          open_issue() { # title, body: one open issue per title
+            local n
+            n=$(gh issue list -R "$REPO" --state open --search "\"$1\" in:title" --json number,title --jq "[.[]|select(.title==\"$1\")][0].number // empty")
+            if [ -z "$n" ]; then gh issue create -R "$REPO" --title "$1" --body "$2"; else echo "issue #$n already open"; fi
+          }
+
+          if ! git rebase "refs/upstream-tags/$TAG"; then
+            files=$(git diff --name-only --diff-filter=U | sed 's/^/- /')
+            git rebase --abort
+            open_issue "Veyra sync $TAG: rebase conflict" "Rebasing \`certifried\` onto upstream \`$TAG\` conflicts in:
+
+          $files
+
+          Nothing was pushed. Resolve it by hand: \`git checkout -b sync/$TAG certifried && git rebase $TAG\` (with the upstream tag fetched), fix the files, push \`sync/$TAG\`, and run the Windows build on it. Run: $GITHUB_SERVER_URL/$REPO/actions/runs/$GITHUB_RUN_ID"
+            echo "result=conflict" >> "$GITHUB_OUTPUT"
+            echo "::warning::rebase conflict, issue opened"
+            exit 0
+          fi
+
+          printf '%s\n' "$TAG" > CERTIFRIED_BASE
+          git add CERTIFRIED_BASE
+          git commit -q -m "CertiFried build: based on upstream $TAG"
+          sha=$(git rev-parse HEAD)
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+
+          if ! git push "https://x-access-token:${PUSH_TOKEN}@github.com/${REPO}.git" "$branch" 2>push.err; then
+            cat push.err
+            open_issue "Veyra sync $TAG: cannot push sync branch" "Pushing \`$branch\` failed. If the message mentions workflow files, add a repository secret \`VEYRA_SYNC_TOKEN\` (fine-grained token for this repository with Contents, Workflows and Issues read/write); the built-in token may not push commits that touch .github/workflows. Secret present: $HAVE_PAT.
+
+          \`\`\`
+          $(cat push.err)
+          \`\`\`
+          Run: $GITHUB_SERVER_URL/$REPO/actions/runs/$GITHUB_RUN_ID"
+            echo "result=push-failed" >> "$GITHUB_OUTPUT"
+            exit 1
+          fi
+
+          # the push may start windows-build.yml itself (path filter); if it does not within ~2 minutes, dispatch it
+          run=""
+          for i in $(seq 1 12); do
+            run=$(gh run list -R "$REPO" -w windows-build.yml -b "$branch" --commit "$sha" -L 10 --json databaseId,event --jq '[.[]|select(.event=="push")][0].databaseId // empty')
+            [ -n "$run" ] && break
+            sleep 10
+          done
+          if [ -z "$run" ]; then
+            gh workflow run windows-build.yml -R "$REPO" --ref "$branch"
+            for i in $(seq 1 12); do
+              sleep 10
+              run=$(gh run list -R "$REPO" -w windows-build.yml -b "$branch" --commit "$sha" -L 10 --json databaseId,event --jq '[.[]|select(.event=="workflow_dispatch")][0].databaseId // empty')
+              [ -n "$run" ] && break
+            done
+          fi
+          [ -n "$run" ] || { echo "::error::no windows-build run found for $sha"; echo "result=no-run" >> "$GITHUB_OUTPUT"; exit 1; }
+          echo "run_id=$run" >> "$GITHUB_OUTPUT"
+          echo "build run: $GITHUB_SERVER_URL/$REPO/actions/runs/$run"
+          if gh run watch "$run" -R "$REPO" --interval 60 --exit-status; then
+            echo "result=green" >> "$GITHUB_OUTPUT"
+          else
+            echo "result=red" >> "$GITHUB_OUTPUT"
+            open_issue "Veyra sync $TAG: build or tests failed" "The Windows build of \`$branch\` failed (build, headless tests, shared-output tests or the shipped-exe check). Run: $GITHUB_SERVER_URL/$REPO/actions/runs/$run"
+            exit 1
+          fi
+
+  publish:
+    needs: [detect, sync]
+    if: needs.sync.outputs.result == 'green'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: write   # create the release and its tag
+      actions: read     # download the build artifact
+    steps:
+      - name: Publish the fork prerelease
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          TAG: ${{ needs.detect.outputs.latest }}
+          SHA: ${{ needs.sync.outputs.sha }}
+          RUN_ID: ${{ needs.sync.outputs.run_id }}
+        run: |
+          set -euo pipefail
+          mkdir dl
+          gh run download "$RUN_ID" -R "$REPO" -n veyra-windows-ci-no-gpu-runtimes -D dl
+          zip=$(ls dl/*.zip)
+          [ "$(ls dl/*.zip | wc -l)" = 1 ] || { echo "::error::expected one zip"; exit 1; }
+          name=$(basename "$zip")
+          built=$(grep -F "  $name" dl/SHA256SUMS.txt | cut -d' ' -f1)
+          mine=$(sha256sum "$zip" | cut -d' ' -f1)
+          [ "$built" = "$mine" ] || { echo "::error::zip digest $mine does not match the build's $built"; exit 1; }
+          printf '%s  %s\n' "$mine" "$name" > dl/SHA256SUMS
+          n=$(gh release list -R "$REPO" -L 200 --json tagName --jq "[.[]|select(.tagName|startswith(\"certifried-$TAG-\"))]|length")
+          rel="certifried-$TAG-$((n + 1))"
+          gh release create "$rel" "$zip" dl/SHA256SUMS -R "$REPO" --target "$SHA" --prerelease \
+            --title "CertiFried build of Veyra $TAG (#$((n + 1)))" \
+            --notes "Modified build of Veyra $TAG (GPL-3.0) for CertiFried Studio. Not an official Veyra release. Portable package without proprietary GPU runtimes; includes veyra-headless.exe. Built and tested by $GITHUB_SERVER_URL/$REPO/actions/runs/$RUN_ID from sync/$TAG. See CERTIFRIED_CHANGES.md. zip SHA256: $mine"
+          echo "published $rel" >> "$GITHUB_STEP_SUMMARY"

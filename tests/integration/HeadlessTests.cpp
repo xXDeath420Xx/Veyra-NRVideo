@@ -335,8 +335,9 @@ int wmain(int argc, wchar_t** argv) {
 
         // shared frames counter advances
         const auto before = header.frames();
-        check(waitFor([&] { return header.frames() >= before + 10; }, 5s),
-              std::format("shared frame counter advances ({} -> {})", before, header.frames()));
+        // Measured first: check()'s arguments are not evaluated left to right.
+        const bool advanced = waitFor([&] { return header.frames() >= before + 10; }, 5s);
+        check(advanced, std::format("shared frame counter advances ({} -> {})", before, header.frames()));
         check(header.status() == engine::kSharedFrameOk, "running header status is ok");
         status = http(port, "GET", "/status", token);
         check(status.number("width") > 0 && status.number("height") > 0 && uint32_t(status.number("width")) == header.h->width &&
@@ -378,7 +379,8 @@ int wmain(int argc, wchar_t** argv) {
         reply = http(port, "POST", "/quit", token);
         check(reply.status == 200, "quit accepted");
         const auto quitAt = Clock::now();
-        check(WaitForSingleObject(child.process, 2000) == WAIT_OBJECT_0, std::format("quit exits within 2 s ({:.2f} s)", seconds(quitAt)));
+        const bool quit = WaitForSingleObject(child.process, 2000) == WAIT_OBJECT_0;
+        check(quit, std::format("quit exits within 2 s ({:.2f} s)", seconds(quitAt)));
         DWORD code = 99;
         GetExitCodeProcess(child.process, &code);
         check(code == 0, "quit exit code 0");

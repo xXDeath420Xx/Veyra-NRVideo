@@ -19,3 +19,17 @@ THIRD_PARTY_NOTICES.md).
   `include/veyra/engine/SharedTextureOutput.h`, `src/engine/SharedTextureOutput.cpp`, `shaders/SharedOutputRgba8.hlsl`,
   `tests/unit/SharedTextureOutputTests.cpp`, `include/veyra/engine/EngineController.h`, `src/engine/EngineController.cpp`,
   `CMakeLists.txt`, `.github/workflows/windows-build.yml`.
+- 2026-12-11: `veyra-headless.exe`, Veyra's engine with no window and no Qt, for CertiFried Studio. It takes a session id
+  and a control port on the command line and a token as one stdin line, prints one ready line on stdout, and is
+  controlled over HTTP on 127.0.0.1 only (bearer token, exact Host check, browser requests refused): status, capture
+  devices, presets, start, stop, apply a preset, quit. Frames go out through the shared-texture output, preview forced
+  to SDR. It reads Veyra's own settings (presets, chain session, capture preferences, last capture session; only
+  `lastSource` and `autoResume` from the window's QML preferences, read-only) and saves changes to the same files, so
+  the Veyra window sees them. While the Veyra window holds the profile it does not open the capture device and reports
+  "device busy", starting once the window closes. It exits within 2 s when its parent process ends. Two test-only
+  environment switches: `VEYRA_TEST_ALLOW_WARP` lets the engine use the software adapter (CI has no GPU) and
+  `VEYRA_TEST_HEADLESS_REPLAY` replays a file through the live capture scheduler instead of a capture card. The
+  Windows CI builds it, runs its tests on WARP and adds it to the portable package. Files:
+  `apps/veyra-headless/main.cpp`, `apps/veyra-headless/HeadlessControl.h`, `apps/veyra-headless/HeadlessControl.cpp`,
+  `tests/unit/HeadlessControlTests.cpp`, `tests/integration/HeadlessTests.cpp`, `src/gfx/D3D12DeviceContext.cpp`,
+  `CMakeLists.txt`, `.github/workflows/windows-build.yml`.

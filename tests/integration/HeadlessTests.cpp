@@ -1,0 +1,431 @@
+// CertiFried build: integration test for veyra-headless.exe. Runs the real
+// executable as a child process, the way the CertiFried Studio app does: token on
+// stdin, ready line on stdout, control over 127.0.0.1, frames read from the
+// shared-memory header. The source is the file-replay test source the engine's
+// own integration tests use (captureReplayForTest), fed a generated Y4M pattern;
+// the GPU is WARP on CI (VEYRA_TEST_ALLOW_WARP). No capture card or NGX needed.
+//
+//   veyra_headless_tests.exe [--exe <veyra-headless.exe>] [--work <folder>]
+//   veyra_headless_tests.exe --idle-parent      (internal: a parent to kill)
+#include "../../apps/veyra-headless/HeadlessControl.h"
+
+#include "veyra/base/InstanceWindow.h"
+#include "veyra/engine/EffectChain.h"
+#include "veyra/engine/PresetLibrary.h"
+#include "veyra/engine/SharedFrameHeader.h"
+
+#include <ws2tcpip.h>
+
+#include <chrono>
+#include <cstdio>
+#include <format>
+#include <filesystem>
+#include <fstream>
+#include <functional>
+#include <iostream>
+#include <random>
+#include <string>
+#include <thread>
+#include <vector>
+
+using namespace veyra;
+using namespace std::chrono_literals;
+namespace fs = std::filesystem;
+
+namespace {
+int passed = 0, failures = 0;
+bool check(bool ok, const std::string& what) {
+    (ok ? passed : failures)++;
+    std::cout << (ok ? "PASS " : "FAIL ") << what << std::endl;
+    return ok;
+}
+using Clock = std::chrono::steady_clock;
+double seconds(Clock::time_point since) { return std::chrono::duration<double>(Clock::now() - since).count(); }
+
+constexpr char kBusyText[] = "Veyra's window is open. Close it to use Veyra inside CertiFried Studio.";
+constexpr wchar_t kPresetName[] = L"CertiFried test (no effects)";
+
+std::string randomHex(size_t digits) {
+    std::random_device device;
+    std::mt19937_64 random((uint64_t(device()) << 32) ^ device() ^ GetTickCount64() ^ GetCurrentProcessId());
+    std::string out;
+    constexpr char hex[] = "0123456789abcdef";
+    while (out.size() < digits) out += hex[random() & 15];
+    return out;
+}
+
+// A moving gradient, so consecutive frames always differ.
+bool writePattern(const fs::path& file, unsigned width, unsigned height, unsigned frames) {
+    std::ofstream out(file, std::ios::binary);
+    out << "YUV4MPEG2 W" << width << " H" << height << " F30:1 Ip A1:1 C420jpeg\n";
+    std::vector<char> y(size_t(width) * height), uv(size_t(width / 2) * (height / 2));
+    for (unsigned f = 0; f < frames; ++f) {
+        for (unsigned row = 0; row < height; ++row)
+            for (unsigned col = 0; col < width; ++col) y[size_t(row) * width + col] = char((col + row + f * 4) & 0xFF);
+        out << "FRAME\n";
+        out.write(y.data(), std::streamsize(y.size()));
+        std::fill(uv.begin(), uv.end(), char(96 + (f % 64)));
+        out.write(uv.data(), std::streamsize(uv.size()));
+        std::fill(uv.begin(), uv.end(), char(160 - (f % 64)));
+        out.write(uv.data(), std::streamsize(uv.size()));
+    }
+    return bool(out);
+}
+
+struct Reply {
+    int status = 0;
+    std::string body;
+    std::optional<headless::JsonValue> json() const { return headless::parseJson(body); }
+    std::string field(std::string_view key) const {
+        const auto j = json();
+        const auto* v = j ? j->find(key) : nullptr;
+        return v && v->string() ? *v->string() : std::string{};
+    }
+    double number(std::string_view key) const {
+        const auto j = json();
+        const auto* v = j ? j->find(key) : nullptr;
+        return v && std::holds_alternative<double>(v->v) ? std::get<double>(v->v) : -1;
+    }
+};
+
+Reply http(uint16_t port, std::string_view method, std::string_view path, const std::string& token, std::string host = {},
+           std::string_view body = {}) {
+    if (host.empty()) host = "127.0.0.1:" + std::to_string(port);
+    std::string request = std::string(method) + " " + std::string(path) + " HTTP/1.1\r\nHost: " + host + "\r\n";
+    if (!token.empty()) request += "Authorization: Bearer " + token + "\r\n";
+    if (!body.empty()) request += "Content-Type: application/json\r\n";
+    request += "Content-Length: " + std::to_string(body.size()) + "\r\n\r\n" + std::string(body);
+    Reply reply;
+    SOCKET s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    DWORD timeout = 20000;
+    setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&timeout), sizeof(timeout));
+    sockaddr_in a{};
+    a.sin_family = AF_INET;
+    a.sin_port = htons(port);
+    inet_pton(AF_INET, "127.0.0.1", &a.sin_addr);
+    if (connect(s, reinterpret_cast<sockaddr*>(&a), sizeof(a)) == 0) {
+        send(s, request.data(), int(request.size()), 0);
+        std::string raw;
+        char buffer[4096];
+        for (int n; (n = recv(s, buffer, sizeof(buffer), 0)) > 0;) raw.append(buffer, size_t(n));
+        if (raw.size() > 12) reply.status = std::atoi(raw.substr(9, 3).c_str());
+        if (const auto end = raw.find("\r\n\r\n"); end != std::string::npos) reply.body = raw.substr(end + 4);
+    }
+    closesocket(s);
+    return reply;
+}
+
+struct Child {
+    HANDLE process = nullptr;
+    DWORD pid = 0;
+    uint16_t port = 0;
+    std::string ready;
+    bool stdoutClosed = false;
+    ~Child() {
+        if (process) {
+            if (WaitForSingleObject(process, 0) == WAIT_TIMEOUT) TerminateProcess(process, 99);
+            CloseHandle(process);
+        }
+    }
+};
+
+// Starts veyra-headless.exe as the app does: token on stdin, one ready line on stdout.
+bool launch(const fs::path& exe, const std::wstring& arguments, const std::string& token, Child& child) {
+    SECURITY_ATTRIBUTES inherit{sizeof(inherit), nullptr, TRUE};
+    HANDLE inRead = nullptr, inWrite = nullptr, outRead = nullptr, outWrite = nullptr;
+    if (!CreatePipe(&inRead, &inWrite, &inherit, 0) || !CreatePipe(&outRead, &outWrite, &inherit, 0)) return false;
+    SetHandleInformation(inWrite, HANDLE_FLAG_INHERIT, 0);
+    SetHandleInformation(outRead, HANDLE_FLAG_INHERIT, 0);
+    const HANDLE nul = CreateFileW(L"NUL", GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, &inherit, OPEN_EXISTING, 0, nullptr);
+    STARTUPINFOW si{sizeof(si)};
+    si.dwFlags = STARTF_USESTDHANDLES;
+    si.hStdInput = inRead;
+    si.hStdOutput = outWrite;
+    si.hStdError = nul;
+    std::wstring command = L"\"" + exe.wstring() + L"\" " + arguments;
+    PROCESS_INFORMATION pi{};
+    const bool created = CreateProcessW(exe.c_str(), command.data(), nullptr, nullptr, TRUE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi);
+    CloseHandle(inRead);
+    CloseHandle(outWrite);
+    CloseHandle(nul);
+    if (!created) {
+        std::cout << "CreateProcess failed " << GetLastError() << std::endl;
+        CloseHandle(inWrite);
+        CloseHandle(outRead);
+        return false;
+    }
+    CloseHandle(pi.hThread);
+    child.process = pi.hProcess;
+    child.pid = pi.dwProcessId;
+    const std::string line = token + "\n";
+    DWORD written = 0;
+    WriteFile(inWrite, line.data(), DWORD(line.size()), &written, nullptr);
+    CloseHandle(inWrite);
+    // Read the ready line, then wait for end of file (stdout closed), on a thread
+    // so a silent child cannot hang the test.
+    struct Shared {
+        std::string ready;
+        bool eof = false;
+        HANDLE done = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        HANDLE line = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    };
+    auto shared = std::make_shared<Shared>();
+    std::thread([outRead, shared] {
+        char c = 0;
+        DWORD n = 0;
+        bool newline = false;
+        while (ReadFile(outRead, &c, 1, &n, nullptr) && n == 1) {
+            if (!newline) {
+                if (c == '\n') { newline = true; SetEvent(shared->line); }
+                else shared->ready += c;
+            }
+        }
+        shared->eof = true;
+        SetEvent(shared->line);
+        SetEvent(shared->done);
+        CloseHandle(outRead);
+    }).detach();
+    if (WaitForSingleObject(shared->line, 30000) != WAIT_OBJECT_0) return false;
+    child.ready = shared->ready;
+    child.stdoutClosed = WaitForSingleObject(shared->done, 5000) == WAIT_OBJECT_0 && shared->eof;
+    const auto json = headless::parseJson(child.ready);
+    const auto* ready = json ? json->find("ready") : nullptr;
+    const auto* port = json ? json->find("port") : nullptr;
+    if (!ready || !ready->isBool() || !std::get<bool>(ready->v) || !port || !std::holds_alternative<double>(port->v)) return false;
+    child.port = uint16_t(std::get<double>(port->v));
+    return child.port != 0;
+}
+
+struct Header {
+    HANDLE mapping = nullptr;
+    const volatile engine::SharedFrameHeader* h = nullptr;
+    explicit Header(const std::string& session) {
+        mapping = OpenFileMappingW(FILE_MAP_READ, FALSE, (L"Local\\CertiFriedVeyra-" + headless::wide(session)).c_str());
+        if (mapping) h = static_cast<const volatile engine::SharedFrameHeader*>(MapViewOfFile(mapping, FILE_MAP_READ, 0, 0, sizeof(engine::SharedFrameHeader)));
+    }
+    ~Header() {
+        if (h) UnmapViewOfFile(const_cast<engine::SharedFrameHeader*>(h));
+        if (mapping) CloseHandle(mapping);
+    }
+    uint64_t frames() const { return h ? engine::sharedLoad(h->frameCounter) : 0; }
+    uint32_t status() const { return h ? engine::sharedLoad(h->status) : 0xFFFFFFFFu; }
+    uint32_t producer() const { return h ? engine::sharedLoad(h->producerAlive) : 0xFFFFFFFFu; }
+    std::string text() const {
+        if (!h) return {};
+        char copy[sizeof(h->statusText)]{};
+        for (size_t i = 0; i + 1 < sizeof(copy); ++i) copy[i] = h->statusText[i];
+        return copy;
+    }
+};
+
+bool waitFor(const std::function<bool()>& condition, std::chrono::milliseconds limit) {
+    const auto deadline = Clock::now() + limit;
+    while (Clock::now() < deadline) {
+        if (condition()) return true;
+        std::this_thread::sleep_for(50ms);
+    }
+    return condition();
+}
+
+bool logClean(const fs::path& log, const std::string& token) {
+    std::ifstream in(log, std::ios::binary);
+    const std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    return !text.empty() && text.find(token) == std::string::npos;
+}
+
+void seedPreset(const fs::path& dataDir) {
+    engine::PresetLibrary library(dataDir / L"presets.v1");
+    library.setIncludeBuiltins(false);
+    library.load();
+    engine::PresetEntry entry;
+    entry.name = kPresetName;
+    entry.kind = engine::ChainMode::List;
+    entry.contents = engine::presetContentMask(engine::PresetContent::Chain);
+    entry.chain = engine::toChain(engine::EnhancementSettings{});
+    check(library.put(entry, true), "seed a list preset in the test profile");
+}
+} // namespace
+
+int wmain(int argc, wchar_t** argv) {
+    if (argc == 2 && std::wstring_view(argv[1]) == L"--idle-parent") {
+        Sleep(INFINITE);
+        return 0;
+    }
+    fs::path self(argv[0]);
+    {
+        wchar_t path[MAX_PATH]{};
+        GetModuleFileNameW(nullptr, path, MAX_PATH);
+        self = path;
+    }
+    fs::path exe = self.parent_path() / L"veyra-headless.exe";
+    fs::path work = fs::temp_directory_path() / (L"veyra-headless-it-" + std::to_wstring(GetCurrentProcessId()));
+    for (int i = 1; i + 1 < argc; i += 2) {
+        if (std::wstring_view(argv[i]) == L"--exe") exe = argv[i + 1];
+        else if (std::wstring_view(argv[i]) == L"--work") work = argv[i + 1];
+    }
+    if (!fs::exists(exe)) {
+        std::cout << "veyra-headless.exe not found: " << exe.string() << std::endl;
+        return 2;
+    }
+    WSADATA wsa{};
+    WSAStartup(MAKEWORD(2, 2), &wsa);
+    std::error_code ec;
+    fs::remove_all(work, ec);
+    fs::create_directories(work / L"data1");
+    fs::create_directories(work / L"data2");
+    const auto pattern = work / L"pattern.y4m";
+    // 256x144 at 30 fps for 40 s: longer than the test, so the end of the file
+    // never stands in for a stop.
+    check(writePattern(pattern, 256, 144, 1200), "generate the Y4M test pattern");
+    SetEnvironmentVariableW(L"VEYRA_TEST_ALLOW_WARP", L"1");
+    SetEnvironmentVariableW(L"VEYRA_TEST_HEADLESS_REPLAY", pattern.c_str());
+    const std::string token = randomHex(48);
+
+    // --- run 1: control, preset, start/stop, device busy, quit -------------------
+    {
+        const auto data = work / L"data1";
+        seedPreset(data);
+        const auto session = randomHex(16);
+        Child child;
+        const auto launchArgs = L"--session " + headless::wide(session) + L" --control-port 0 --data-dir \"" + data.wstring() + L"\"";
+        if (!check(launch(exe, launchArgs, token, child), "ready line {\"ready\":true,\"port\":p} on stdout")) {
+            std::cout << "ready line: " << child.ready << std::endl;
+            return 1;
+        }
+        check(child.stdoutClosed, "stdout closes after the ready line");
+        const auto port = child.port;
+
+        auto wrong = http(port, "GET", "/status", std::string(48, 'f'));
+        check(wrong.status == 401, "a wrong token gets 401");
+        check(wrong.body.find(token) == std::string::npos, "401 does not echo the token");
+        check(http(port, "GET", "/status", {}).status == 401, "no token gets 401");
+        check(http(port, "GET", "/status", token, "localhost:" + std::to_string(port)).status == 403, "a wrong Host gets 403");
+        check(http(port, "GET", "/status", token, "127.0.0.1:" + std::to_string(port + 1)).status == 403, "a Host with another port gets 403");
+
+        Header header(session);
+        check(header.h && engine::sharedLoad(header.h->magic) == engine::kSharedFrameMagic && header.h->version == engine::kSharedFrameVersion,
+              "shared header exists for the session");
+        check(header.producer() == child.pid, "header names the headless process as producer");
+        check(header.status() == engine::kSharedFrameNoSignal, "idle header status is no_signal");
+
+        auto status = http(port, "GET", "/status", token);
+        check(status.status == 200 && status.field("state") == "idle", "status starts idle: " + status.body);
+        const auto j = status.json();
+        check(j && j->find("device") && j->find("preset") && j->find("fps") && j->find("width") && j->find("height") && j->find("statusText"),
+              "status has state, device, preset, fps, width, height, statusText");
+
+        const auto presets = http(port, "GET", "/presets", token);
+        check(presets.status == 200 && presets.body.find(headless::utf8(kPresetName)) != std::string::npos, "presets lists the profile's preset: " + presets.body);
+        const auto devices = http(port, "GET", "/devices", token);
+        check(devices.status == 200 && devices.body.find("test-replay") != std::string::npos, "devices lists the test source: " + devices.body);
+
+        check(http(port, "POST", "/preset", token, {}, R"({"name":"no such preset"})").status == 404, "unknown preset gets 404");
+        auto applied = http(port, "POST", "/preset", token, {}, "{\"name\":" + headless::jsonQuote(headless::utf8(kPresetName)) + "}");
+        check(applied.status == 200 && applied.body.find("\"saved\":true") != std::string::npos, "preset applies and is saved: " + applied.body);
+        check(fs::exists(data / L"chain-session.v1"), "the preset is written to Veyra's chain session file");
+        check(http(port, "GET", "/status", token).field("preset") == headless::utf8(kPresetName), "status names the applied preset");
+
+        // start -> running within 10 s
+        const auto started = Clock::now();
+        auto reply = http(port, "POST", "/start", token, {}, "{}");
+        check(reply.status == 200, "start accepted: " + reply.body);
+        const bool running = waitFor([&] { return http(port, "GET", "/status", token).field("state") == "running"; }, 10s);
+        check(running, std::format("status shows running within 10 s ({:.1f} s)", seconds(started)));
+        if (!running) std::cout << "status: " << http(port, "GET", "/status", token).body << std::endl;
+
+        // shared frames counter advances
+        const auto before = header.frames();
+        check(waitFor([&] { return header.frames() >= before + 10; }, 5s),
+              std::format("shared frame counter advances ({} -> {})", before, header.frames()));
+        check(header.status() == engine::kSharedFrameOk, "running header status is ok");
+        status = http(port, "GET", "/status", token);
+        check(status.number("width") > 0 && status.number("height") > 0 && uint32_t(status.number("width")) == header.h->width &&
+                  uint32_t(status.number("height")) == header.h->height,
+              "status reports the shared frame size: " + status.body);
+        check(status.field("device") == "Test pattern (file replay)", "status names the device");
+        check(waitFor([&] { return http(port, "GET", "/status", token).number("fps") > 0; }, 4s), "status reports a measured fps");
+
+        // stop -> counter stops
+        reply = http(port, "POST", "/stop", token);
+        check(reply.status == 200, "stop accepted");
+        check(waitFor([&] { return http(port, "GET", "/status", token).field("state") == "idle"; }, 5s), "status returns to idle after stop");
+        const auto stopped = header.frames();
+        std::this_thread::sleep_for(1500ms);
+        check(header.frames() == stopped, std::format("shared frame counter stops after stop ({} -> {})", stopped, header.frames()));
+        check(header.status() == engine::kSharedFrameNoSignal, "stopped header status is no_signal");
+
+        // A Veyra window owning the profile: device_busy, the device stays closed.
+        {
+            const HANDLE lock = CreateMutexW(nullptr, TRUE, instance::profileKey(data).c_str());
+            reply = http(port, "POST", "/start", token, {}, "{}");
+            check(reply.status == 200 && reply.field("state") == "device_busy", "start while the window holds the profile reports device_busy: " + reply.body);
+            status = http(port, "GET", "/status", token);
+            check(status.field("state") == "device_busy" && status.field("statusText") == kBusyText, "status text tells the user to close the window");
+            check(header.status() == engine::kSharedFrameDeviceBusy && header.text() == kBusyText, "header status is device_busy with the text");
+            check(http(port, "POST", "/preset", token, {}, "{\"name\":" + headless::jsonQuote(headless::utf8(kPresetName)) + "}").status == 409,
+                  "presets are not changed while the window is open");
+            const auto busyFrames = header.frames();
+            std::this_thread::sleep_for(1000ms);
+            check(header.frames() == busyFrames, "no frames while busy (device not opened)");
+            ReleaseMutex(lock);
+            CloseHandle(lock);
+            check(waitFor([&] { return http(port, "GET", "/status", token).field("state") == "running"; }, 12s),
+                  "the waiting capture starts once the window closes");
+            http(port, "POST", "/stop", token);
+            check(waitFor([&] { return http(port, "GET", "/status", token).field("state") == "idle"; }, 5s), "stopped again");
+        }
+
+        reply = http(port, "POST", "/quit", token);
+        check(reply.status == 200, "quit accepted");
+        const auto quitAt = Clock::now();
+        check(WaitForSingleObject(child.process, 2000) == WAIT_OBJECT_0, std::format("quit exits within 2 s ({:.2f} s)", seconds(quitAt)));
+        DWORD code = 99;
+        GetExitCodeProcess(child.process, &code);
+        check(code == 0, "quit exit code 0");
+        check(header.producer() == 0, "header producerAlive is 0 after exit");
+        check(logClean(data / L"headless.log", token), "headless.log exists and never contains the token");
+    }
+
+    // --- run 2: autoResume from the window's preferences, parent-pid exit ---------
+    {
+        const auto data = work / L"data2";
+        {
+            std::ofstream prefs(data / L"qml-preferences.v1.json", std::ios::binary);
+            prefs << R"({"autoResume": true, "lastSource": {"kind": "capture", "label": "Test"}})";
+        }
+        STARTUPINFOW si{sizeof(si)};
+        PROCESS_INFORMATION parent{};
+        std::wstring command = L"\"" + self.wstring() + L"\" --idle-parent";
+        check(CreateProcessW(self.c_str(), command.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &parent),
+              "start a stand-in parent process");
+        CloseHandle(parent.hThread);
+        const auto session = randomHex(16);
+        Child child;
+        const auto launchArgs = L"--session " + headless::wide(session) + L" --control-port 0 --data-dir \"" + data.wstring() +
+                                L"\" --parent-pid " + std::to_wstring(parent.dwProcessId);
+        if (check(launch(exe, launchArgs, token, child), "second instance ready")) {
+            Header header(session);
+            const auto port = child.port;
+            check(waitFor([&] { return http(port, "GET", "/status", token).field("state") == "running"; }, 10s),
+                  "autoResume with a capture lastSource starts without /start");
+            const auto before = header.frames();
+            check(waitFor([&] { return header.frames() >= before + 10; }, 5s), "frames flow after autoResume");
+            const auto prefsBefore = fs::last_write_time(data / L"qml-preferences.v1.json");
+            TerminateProcess(parent.hProcess, 0);
+            const auto killed = Clock::now();
+            const bool exited = WaitForSingleObject(child.process, 2000) == WAIT_OBJECT_0;
+            check(exited, std::format("parent exit: headless stops and exits within 2 s ({:.2f} s)", seconds(killed)));
+            check(header.producer() == 0, "header producerAlive is 0 after the parent-pid exit");
+            check(fs::last_write_time(data / L"qml-preferences.v1.json") == prefsBefore, "qml-preferences.v1.json is only read");
+            check(logClean(data / L"headless.log", token), "second headless.log never contains the token");
+        }
+        TerminateProcess(parent.hProcess, 0);
+        CloseHandle(parent.hProcess);
+    }
+
+    std::cout << passed << " passed, " << failures << " failed" << std::endl;
+    if (!failures) fs::remove_all(work, ec);
+    else std::cout << "logs kept in " << work.string() << std::endl;
+    WSACleanup();
+    return failures ? 1 : 0;
+}

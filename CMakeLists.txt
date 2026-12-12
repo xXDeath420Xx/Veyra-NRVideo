@@ -580,6 +580,22 @@ target_link_libraries(veyra_shared_output_tests PRIVATE veyra_base d3d12 d3d11 d
 add_dependencies(veyra_shared_output_tests veyra_shader_shared_output_rgba8)
 veyra_apply_warnings(veyra_shared_output_tests)
 add_test(NAME veyra_shared_output COMMAND veyra_shared_output_tests)
+# CertiFried build: veyra-headless.exe (target veyra_headless, declared beside
+# veyra_engine). Its control layer (command line, token, JSON, local server) has
+# no engine or Qt dependency; this test covers it in every configuration.
+add_executable(veyra_headless_control_tests tests/unit/HeadlessControlTests.cpp apps/veyra-headless/HeadlessControl.cpp)
+target_compile_features(veyra_headless_control_tests PRIVATE cxx_std_20)
+target_link_libraries(veyra_headless_control_tests PRIVATE veyra_base ws2_32)
+veyra_apply_warnings(veyra_headless_control_tests)
+add_test(NAME veyra_headless_control COMMAND veyra_headless_control_tests)
+# The integration test drives a built veyra-headless.exe as a child process
+# (file replay on WARP; tests/integration/HeadlessTests.cpp). It links no engine.
+# PresetLibrary/EffectChain seed a preset in the test profile (as veyra_hdr_tuning_tests).
+add_executable(veyra_headless_tests tests/integration/HeadlessTests.cpp apps/veyra-headless/HeadlessControl.cpp
+  src/engine/PresetLibrary.cpp src/engine/EffectChain.cpp)
+target_compile_features(veyra_headless_tests PRIVATE cxx_std_20)
+target_link_libraries(veyra_headless_tests PRIVATE veyra_base ws2_32)
+target_link_options(veyra_headless_tests PRIVATE /STACK:33554432)
 
 # ---------------------------------------------------------------------------
 # veyra_parity: RenoDX-equivalent codec reference (CPU golden + shaders later).
@@ -2158,6 +2174,18 @@ add_executable(veyra_sr_reconstruction_tests tests/integration/SrReconstructionT
   target_compile_definitions(veyra_engine PUBLIC VEYRA_PROJECT_ROOT="${CMAKE_CURRENT_SOURCE_DIR}" VEYRA_SHADER_DIR="${CMAKE_BINARY_DIR}/shaders")
   target_link_libraries(veyra_engine PUBLIC veyra_pipeline veyra_sources veyra_sinks veyra_ngx veyra_nvof)
   target_sources(veyra_engine PRIVATE src/engine/ConsoleAimReadback.cpp)
+  # CertiFried build: veyra-headless.exe, the engine with no window and no Qt,
+  # controlled by the CertiFried Studio app over a local token API
+  # (apps/veyra-headless/main.cpp). Links veyra_engine only.
+  add_executable(veyra_headless WIN32 apps/veyra-headless/main.cpp apps/veyra-headless/HeadlessControl.cpp)
+  set_target_properties(veyra_headless PROPERTIES OUTPUT_NAME veyra-headless)
+  target_compile_features(veyra_headless PRIVATE cxx_std_20)
+  target_compile_options(veyra_headless PRIVATE /utf-8)
+  # CapturePreferenceStore.h: the window's header-only capture settings store.
+  target_include_directories(veyra_headless PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/apps/veyra/ui)
+  target_link_libraries(veyra_headless PRIVATE veyra_engine ws2_32)
+  # No veyra_apply_warnings: the engine headers are not /W4 /WX clean (PreviewView.h).
+  add_dependencies(veyra_headless_tests veyra_headless)
   add_executable(veyra_vfg_export_probe tests/integration/VfgExportProbe.cpp)
   target_compile_features(veyra_vfg_export_probe PRIVATE cxx_std_20)
   target_compile_options(veyra_vfg_export_probe PRIVATE /utf-8)

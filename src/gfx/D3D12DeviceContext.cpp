@@ -224,6 +224,10 @@ bool D3D12DeviceContext::initialize(const DeviceContextDesc& desc, Status& statu
     // Keep every backend on one hardware adapter. Never silently use WARP.
     // The user's compute adapter (preferredAdapterLuid) is tried first when
     // the caller did not pin one; the default order remains the fallback.
+    // CertiFried build: VEYRA_TEST_ALLOW_WARP=1 (integration tests on GPU-less CI
+    // runners only) also accepts the software adapter. High-performance order
+    // still puts any hardware adapter first.
+    const bool allowWarp = GetEnvironmentVariableW(L"VEYRA_TEST_ALLOW_WARP", nullptr, 0) > 0;
     DXGI_ADAPTER_DESC1 chosenDesc{};
     bool chosen = false;
     const uint64_t preferred = desc.requiredLuid ? 0 : preferredAdapterLuid();
@@ -258,7 +262,7 @@ bool D3D12DeviceContext::initialize(const DeviceContextDesc& desc, Status& statu
         const auto candidateLuid=(uint64_t(uint32_t(candidateDesc.AdapterLuid.HighPart))<<32)|candidateDesc.AdapterLuid.LowPart;
         if (pass == 0 && candidateLuid != preferred) continue;
         if ((!desc.requiredVendorId||candidateDesc.VendorId==desc.requiredVendorId) &&
-            (!desc.requiredLuid||candidateLuid==desc.requiredLuid) && !isSoftware &&
+            (!desc.requiredLuid||candidateLuid==desc.requiredLuid) && (!isSoftware || allowWarp) &&
             SUCCEEDED(D3D12CreateDevice(candidate.Get(),D3D_FEATURE_LEVEL_12_0,__uuidof(ID3D12Device),nullptr))) {
             adapter_ = candidate;
             chosenDesc = candidateDesc;

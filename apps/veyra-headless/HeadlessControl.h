@@ -1,0 +1,123 @@
+#pragma once
+// CertiFried build: the parts of veyra-headless.exe that need neither the engine nor
+// Qt, so they build and test in a bare configure (tests/unit/HeadlessControlTests.cpp):
+// the command line, the stdin token, a small JSON reader and writer, Veyra's QML
+// preference fields the headless mode reads, and the local control server.
+//
+// Control server rules (CertiFried Studio spec 10.5):
+//   * binds 127.0.0.1 only;
+//   * Host must be exactly 127.0.0.1:<port>, else 403 (DNS rebinding);
+//   * a browser request (Origin or Sec-Fetch-* headers) is refused with 403;
+//   * every request needs "Authorization: Bearer <token>", else 401;
+//   * bounded framing: headers up to 8 KiB, body up to 64 KiB, 5 s to send it;
+//   * the token is never logged or echoed.
+#include <winsock2.h>
+#include <windows.h>
+
+#include <atomic>
+#include <cstdint>
+#include <filesystem>
+#include <functional>
+#include <map>
+#include <memory>
+#include <optional>
+#include <span>
+#include <string>
+#include <string_view>
+#include <thread>
+#include <variant>
+#include <vector>
+
+namespace veyra::headless {
+
+// --- command line -----------------------------------------------------------
+// veyra-headless.exe --session <16hex> --control-port <0..65535> [--data-dir <dir>] [--parent-pid <pid>]
+struct Arguments {
+    std::wstring session;           // 16 hex digits: names the shared-output objects
+    uint16_t controlPort = 0;       // 0: any free port, reported on the ready line
+    std::filesystem::path dataDir;  // empty: Veyra's own profile folder
+    DWORD parentPid = 0;            // 0: no parent to follow
+};
+bool validSession(std::wstring_view session);
+bool parseArguments(std::span<const std::wstring> args, Arguments& out, std::string& error);
+
+// --- token ------------------------------------------------------------------
+// One line on stdin ("\n" or "\r\n"). 16..256 characters of [A-Za-z0-9-_.~+/=].
+bool validToken(std::string_view token);
+std::optional<std::string> readTokenLine(HANDLE input);
+
+// --- JSON -------------------------------------------------------------------
+struct JsonValue;
+using JsonObject = std::map<std::string, JsonValue, std::less<>>;
+using JsonArray = std::vector<JsonValue>;
+struct JsonValue {
+    std::variant<std::nullptr_t, bool, double, std::string, std::shared_ptr<JsonArray>, std::shared_ptr<JsonObject>> v = nullptr;
+    bool isObject() const { return std::holds_alternative<std::shared_ptr<JsonObject>>(v); }
+    bool isString() const { return std::holds_alternative<std::string>(v); }
+    bool isBool() const { return std::holds_alternative<bool>(v); }
+    const JsonObject* object() const { return isObject() ? std::get<std::shared_ptr<JsonObject>>(v).get() : nullptr; }
+    const std::string* string() const { return isString() ? &std::get<std::string>(v) : nullptr; }
+    // Member lookup on an object; nullptr when this is not an object or the key is absent.
+    const JsonValue* find(std::string_view key) const;
+};
+// Strict RFC 8259 (UTF-8 in, \u escapes decoded to UTF-8), at most 64 levels deep.
+std::optional<JsonValue> parseJson(std::string_view text);
+// A quoted JSON string; `utf8` is expected to be UTF-8 already.
+std::string jsonQuote(std::string_view utf8);
+
+std::string utf8(std::wstring_view wide);
+std::wstring wide(std::string_view utf8);
+
+// --- Veyra's QML preferences (read only) -------------------------------------
+// The GUI owns qml-preferences.v1.json; the headless mode only reads two fields.
+struct QmlPreferences {
+    bool readable = false;            // false: missing or damaged file; defaults stand
+    std::string lastSourceKind;       // "capture", "file", "screen", "ps5", ...
+    std::string lastSourceLabel;
+    bool autoResume = false;
+};
+QmlPreferences readQmlPreferences(const std::filesystem::path& file);
+
+// --- control server ---------------------------------------------------------
+struct HttpRequest {
+    std::string method;   // "GET" / "POST"
+    std::string path;     // "/status"
+    std::string body;     // raw bytes, JSON when present
+};
+struct HttpResponse {
+    int status = 200;
+    std::string body = "{}"; // JSON
+};
+using HttpHandler = std::function<HttpResponse(const HttpRequest&)>;
+// Short status reason for a code ("Unauthorized").
+const char* httpReason(int status);
+
+class ControlServer {
+public:
+    ControlServer();
+    ~ControlServer();
+    ControlServer(const ControlServer&) = delete;
+    ControlServer& operator=(const ControlServer&) = delete;
+    // Listens on 127.0.0.1:port (0 = any free port) and serves requests one at a
+    // time on its own thread. The handler runs on that thread.
+    bool start(uint16_t port, std::string token, HttpHandler handler, std::string& error);
+    uint16_t port() const { return port_; }
+    void stop();
+    // Exposed for the unit tests: the decision for one raw request, without sockets.
+    HttpResponse handle(std::string_view raw) const;
+
+private:
+    void run();
+    SOCKET listener_ = INVALID_SOCKET;
+    uint16_t port_ = 0;
+    std::string token_;
+    HttpHandler handler_;
+    std::atomic<bool> stopping_{false};
+    std::thread thread_;
+    bool wsa_ = false;
+};
+
+// Writes "HTTP/1.1 <status> ..." with the JSON body; Connection: close.
+std::string formatResponse(const HttpResponse& response);
+
+} // namespace veyra::headless

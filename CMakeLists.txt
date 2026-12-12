@@ -594,8 +594,10 @@ add_test(NAME veyra_headless_control COMMAND veyra_headless_control_tests)
 add_executable(veyra_headless_tests tests/integration/HeadlessTests.cpp apps/veyra-headless/HeadlessControl.cpp
   src/engine/PresetLibrary.cpp src/engine/PresetStore.cpp src/engine/EffectChain.cpp)
 target_compile_features(veyra_headless_tests PRIVATE cxx_std_20)
-target_link_libraries(veyra_headless_tests PRIVATE veyra_base ws2_32)
+target_link_libraries(veyra_headless_tests PRIVATE veyra_base ws2_32 ole32)
 target_link_options(veyra_headless_tests PRIVATE /STACK:33554432)
+# CapturePreferenceStore.h (header only): its unreadable-file rule is checked directly.
+target_include_directories(veyra_headless_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/apps/veyra/ui)
 
 # ---------------------------------------------------------------------------
 # veyra_parity: RenoDX-equivalent codec reference (CPU golden + shaders later).

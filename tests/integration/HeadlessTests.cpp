@@ -11,6 +11,7 @@
 //   veyra_headless_tests.exe --idle-parent      (internal: a parent to kill)
 #include "../../apps/veyra-headless/HeadlessControl.h"
 
+#include "CapturePreferenceStore.h"
 #include "veyra/base/InstanceWindow.h"
 #include "veyra/engine/EffectChain.h"
 #include "veyra/engine/PresetLibrary.h"
@@ -341,8 +342,9 @@ int wmain(int argc, wchar_t** argv) {
         auto status = http(port, "GET", "/status", token);
         check(status.status == 200 && status.field("state") == "idle", "status starts idle: " + status.body);
         const auto j = status.json();
-        check(j && j->find("device") && j->find("preset") && j->find("fps") && j->find("width") && j->find("height") && j->find("statusText"),
-              "status has state, device, preset, fps, width, height, statusText");
+        check(j && j->find("device") && j->find("preset") && j->find("fps") && j->find("width") && j->find("height") && j->find("statusText") &&
+                  j->find("errorCode") && status.field("errorCode").empty(),
+              "status has state, device, preset, fps, width, height, statusText and an empty errorCode");
 
         const auto presets = http(port, "GET", "/presets", token);
         check(presets.status == 200 && presets.body.find(headless::utf8(kPresetName)) != std::string::npos, "presets lists the profile's preset: " + presets.body);
@@ -398,7 +400,8 @@ int wmain(int argc, wchar_t** argv) {
             reply = http(port, "POST", "/start", token, {}, "{}");
             check(reply.status == 200 && reply.field("state") == "device_busy", "start while the window holds the profile reports device_busy: " + reply.body);
             status = http(port, "GET", "/status", token);
-            check(status.field("state") == "device_busy" && status.field("statusText") == kBusyText, "status text tells the user to close the window");
+            check(status.field("state") == "device_busy" && status.field("statusText") == kBusyText && status.field("errorCode") == "device_busy",
+                  "status text tells the user to close the window; errorCode device_busy");
             check(header.status() == engine::kSharedFrameDeviceBusy && header.text() == kBusyText, "header status is device_busy with the text");
             check(http(port, "POST", "/preset", token, {}, "{\"name\":" + headless::jsonQuote(headless::utf8(kPresetName)) + "}").status == 409,
                   "presets are not changed while the window is open");
@@ -411,6 +414,19 @@ int wmain(int argc, wchar_t** argv) {
                   "the waiting capture starts once the window closes");
             http(port, "POST", "/stop", token);
             check(waitFor([&] { return http(port, "GET", "/status", token).field("state") == "idle"; }, 5s), "stopped again");
+        }
+
+        // A start that fails after its 202: state error, statusText and errorCode.
+        {
+            const auto failed = http(port, "POST", "/start", token, {}, R"({"device":"no such device"})");
+            check(failed.status == 202, "a start for an unknown device is still accepted with 202: " + failed.body);
+            Reply after;
+            check(waitFor([&] { after = http(port, "GET", "/status", token); return after.field("state") == "error"; }, 5s) &&
+                      after.field("errorCode") == "device_not_found" && after.field("statusText").find("not connected") != std::string::npos,
+                  "the failure surfaces as state error with errorCode device_not_found: " + after.body);
+            check(header.status() == engine::kSharedFrameError, "header status is error");
+            const auto cleared = http(port, "POST", "/stop", token);
+            check(cleared.field("state") == "idle" && cleared.field("errorCode").empty(), "stop clears the error: " + cleared.body);
         }
 
         // A client that connects and never finishes its request: other requests are
@@ -473,6 +489,18 @@ int wmain(int argc, wchar_t** argv) {
         CloseHandle(parent.hProcess);
     }
 
+    // --- capture-preferences.v1: what counts as unreadable -------------------------
+    {
+        const auto dir = work / L"prefs";
+        fs::create_directories(dir);
+        ui::CapturePreferenceStore store(dir);
+        check(store.tryLoad().has_value(), "a missing capture-preferences.v1 is valid (defaults)");
+        check(store.save(ui::CapturePreferences{}) && store.tryLoad() && store.tryLoad()->videoPath.empty(),
+              "a valid file with an empty videoPath loads (and stays writable)");
+        { std::ofstream(dir / L"capture-preferences.v1", std::ios::binary) << "damaged"; }
+        check(!store.tryLoad() && store.load().videoPath.empty(), "a damaged file is unreadable; load() still gives defaults");
+    }
+
     // --- run 3: the window open at start-up, a slow driver, stop during a start ----
     // VEYRA_TEST_HEADLESS_STALL_MS makes every start preparation and device listing
     // wait 4 s first, like a capture driver that does not answer.
@@ -522,8 +550,35 @@ int wmain(int argc, wchar_t** argv) {
             check(after.field("state") == "idle" && header.frames() == 0 && header.status() == engine::kSharedFrameNoSignal,
                   "a stopped start never opens the device: " + after.body);
 
+            // Restart, then stop while the new start is still being prepared: the old
+            // session must stop too (it keeps rendering until the new one opens).
+            reply = http(port, "POST", "/start", token, {}, "{}");
+            check(reply.status == 202 && waitFor([&] { return http(port, "GET", "/status", token).field("state") == "running"; }, 10s),
+                  "a start through the slow preparation reaches running");
+            const auto runningFrames = header.frames();
+            check(waitFor([&] { return header.frames() >= runningFrames + 5; }, 5s), "frames flow before the restart");
+            reply = http(port, "POST", "/start", token, {}, "{}");
+            check(reply.status == 202 && reply.field("state") == "starting", "restart while running answers 202 starting: " + reply.body);
+            const auto restartFrames = header.frames();
+            check(waitFor([&] { return header.frames() >= restartFrames + 3; }, 3s), "the old session still renders while the restart is prepared");
+            reply = http(port, "POST", "/stop", token);
+            check(reply.status == 200, "stop during the restart");
+            const bool released = waitFor([&] { return http(port, "GET", "/status", token).field("state") == "idle"; }, 5s);
+            const auto stoppedAt = header.frames();
+            std::this_thread::sleep_for(1500ms);
+            check(released && header.frames() == stoppedAt && header.status() == engine::kSharedFrameNoSignal,
+                  std::format("restart then stop: the engine stops and the frame counter stops ({} -> {})", stoppedAt, header.frames()));
+            // The restart's preparation finishes later; it must not reopen the device.
+            std::this_thread::sleep_for(3000ms);
+            check(http(port, "GET", "/status", token).field("state") == "idle" && header.frames() == stoppedAt,
+                  "the cancelled restart never reopens the device");
+
             reply = http(port, "POST", "/start", token, {}, "{}");
             check(reply.status == 202, "start answers 202 at once while the driver is stuck: " + reply.body);
+            // More starts while one is prepared: no further preparation thread, they queue.
+            const auto again = http(port, "POST", "/start", token, {}, "{}");
+            const auto third = http(port, "POST", "/start", token, {}, "{}");
+            check(again.status == 202 && third.status == 202, "further starts during a preparation answer 202 (queued)");
             const auto devicesAt = Clock::now();
             const auto devices = http(port, "GET", "/devices", token);
             check(devices.status == 200 && seconds(devicesAt) < 0.5, "devices answers at once while the driver is stuck: " + devices.body);
@@ -535,6 +590,8 @@ int wmain(int argc, wchar_t** argv) {
                   std::format("quit during a stuck driver call, with a stalled client, exits within 2 s ({:.2f} s)", seconds(quitAt)));
             check(header.producer() == 0, "header producerAlive is 0 after that exit");
             check(logClean(data / L"headless.log", token), "third headless.log never contains the token");
+            check(readFile(data / L"headless.log").find("start queued behind the one being prepared") != std::string::npos,
+                  "starts during a preparation are queued, not run in parallel");
             closesocket(stalled);
         } else {
             ReleaseMutex(lock);

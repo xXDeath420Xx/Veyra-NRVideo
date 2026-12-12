@@ -5,6 +5,7 @@
 #include <winevt.h>
 #pragma comment(lib, "wevtapi.lib")
 
+#include <atomic>
 #include <format>
 #include <string>
 #include <vector>
@@ -126,6 +127,11 @@ void setPreferredAdapterLuid(uint64_t luid)
     SetEnvironmentVariableW(L"VEYRA_COMPUTE_ADAPTER_LUID", std::format(L"{:016X}", luid).c_str());
 }
 
+namespace {
+std::atomic<bool> g_softwareAdapterAllowed{false};
+}
+void setSoftwareAdapterAllowedForTests(bool allowed) { g_softwareAdapterAllowed = allowed; }
+
 uint64_t preferredAdapterLuid()
 {
     wchar_t text[32]{};
@@ -179,10 +185,10 @@ bool D3D12DeviceContext::initialize(const DeviceContextDesc& desc, Status& statu
     // Keep every backend on one hardware adapter. Never silently use WARP.
     // The user's compute adapter (preferredAdapterLuid) is tried first when
     // the caller did not pin one; the default order remains the fallback.
-    // CertiFried build: VEYRA_TEST_ALLOW_WARP=1 (integration tests on GPU-less CI
-    // runners only) also accepts the software adapter. High-performance order
-    // still puts any hardware adapter first.
-    const bool allowWarp = GetEnvironmentVariableW(L"VEYRA_TEST_ALLOW_WARP", nullptr, 0) > 0;
+    // CertiFried build: a test binary may also accept the software adapter
+    // (setSoftwareAdapterAllowedForTests; GPU-less CI runners). High-performance
+    // order still puts any hardware adapter first.
+    const bool allowWarp = g_softwareAdapterAllowed.load();
     DXGI_ADAPTER_DESC1 chosenDesc{};
     bool chosen = false;
     const uint64_t preferred = desc.requiredLuid ? 0 : preferredAdapterLuid();

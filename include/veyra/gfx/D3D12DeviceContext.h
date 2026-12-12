@@ -36,6 +36,10 @@ struct AdapterInfo {
 // processes, which create their own device, inherit it.
 void setPreferredAdapterLuid(uint64_t luid);
 uint64_t preferredAdapterLuid();
+// CertiFried build: lets this process's devices use the software adapter (WARP)
+// when no hardware adapter qualifies. Only test binaries call it (CI runners have
+// no GPU); no environment variable or setting reaches it. Default off.
+void setSoftwareAdapterAllowedForTests(bool allowed);
 
 struct DeviceContextDesc {
     bool enableDebugLayer = false;

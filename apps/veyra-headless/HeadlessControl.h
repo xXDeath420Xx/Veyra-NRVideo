@@ -15,11 +15,14 @@
 #include <windows.h>
 
 #include <atomic>
+#include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <filesystem>
 #include <functional>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <span>
 #include <string>
@@ -94,26 +97,38 @@ const char* httpReason(int status);
 
 class ControlServer {
 public:
+    // Connections served at once; more are answered 503 at once. A stalled client
+    // holds one of these for at most 5 s and never delays the others.
+    static constexpr unsigned kMaxConnections = 8;
     ControlServer();
     ~ControlServer();
     ControlServer(const ControlServer&) = delete;
     ControlServer& operator=(const ControlServer&) = delete;
-    // Listens on 127.0.0.1:port (0 = any free port) and serves requests one at a
-    // time on its own thread. The handler runs on that thread.
+    // Listens on 127.0.0.1:port (0 = any free port). Each connection is served on
+    // its own thread; the handler runs there and must be thread-safe.
     bool start(uint16_t port, std::string token, HttpHandler handler, std::string& error);
     uint16_t port() const { return port_; }
-    void stop();
+    // Closes the listener and shuts down every open connection, then waits up to
+    // `timeout` for the threads. False: a handler is still running; the object
+    // must then outlive it (veyra-headless ends the process instead).
+    bool stop(std::chrono::milliseconds timeout = std::chrono::milliseconds(1000));
     // Exposed for the unit tests: the decision for one raw request, without sockets.
     HttpResponse handle(std::string_view raw) const;
 
 private:
-    void run();
-    SOCKET listener_ = INVALID_SOCKET;
+    void acceptLoop();
+    void serve(SOCKET client);
+    std::atomic<SOCKET> listener_{INVALID_SOCKET};
     uint16_t port_ = 0;
     std::string token_;
     HttpHandler handler_;
     std::atomic<bool> stopping_{false};
-    std::thread thread_;
+    std::mutex mutex_;
+    std::condition_variable changed_;
+    HANDLE stopEvent_ = nullptr;   // set by stop(): wakes every connection wait
+    unsigned workers_ = 0;         // serving threads alive (mutex_)
+    bool accepting_ = false;       // accept thread alive (mutex_)
+    std::thread acceptThread_;
     bool wsa_ = false;
 };
 

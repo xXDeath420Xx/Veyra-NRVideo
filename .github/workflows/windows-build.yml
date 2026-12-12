@@ -141,6 +141,7 @@ jobs:
         run: |
           cmake --preset x64-release -B C:\b `
             -DVEYRA_BUILD_QML_UI=ON `
+            -DVEYRA_ENABLE_TEST_SWITCHES=ON `
             -DVEYRA_ENABLE_EXPERIMENTAL_DLSSNR=ON `
             "-DVEYRA_DLSS_SDK_ROOT=$((Resolve-Path third_party_local/nvidia/DLSS_SDK_310.9.16).Path)" `
             -DVEYRA_FFMPEG_ROOT=C:/v/installed/x64-windows `
@@ -152,7 +153,7 @@ jobs:
       # before the Qt front end so a failure shows early.
       - name: Build veyra-headless, its tests and the shaders
         run: |
-          cmake --build C:\b --parallel --target veyra_headless veyra_headless_control_tests veyra_headless_tests
+          cmake --build C:\b --parallel --target veyra_headless veyra_headless_test veyra_headless_control_tests veyra_headless_tests
           $shaders = ninja -C C:\b -t targets all | ForEach-Object { ($_ -split ':')[0] } | Where-Object { $_ -match '^veyra_shader_' } | Sort-Object -Unique
           if ($shaders) { cmake --build C:\b --parallel --target @shaders }
 
@@ -164,8 +165,25 @@ jobs:
           Push-Location C:\b
           try {
             .\veyra_headless_control_tests.exe
-            .\veyra_headless_tests.exe --exe C:\b\veyra-headless.exe --work C:\headless-test
+            .\veyra_headless_tests.exe --exe C:\b\veyra-headless-test.exe --work C:\headless-test
           } finally { Pop-Location }
+
+      # VEYRA_ENABLE_TEST_SWITCHES=ON only adds veyra-headless-test.exe (the tests above).
+      # The shipped veyra-headless.exe is built without the switches; prove it from its
+      # bytes (the names are UTF-16 literals), and that the check would see them.
+      - name: Shipped veyra-headless.exe has no test switches
+        run: |
+          $names = 'VEYRA_TEST_ALLOW_WARP', 'VEYRA_TEST_HEADLESS_REPLAY', 'VEYRA_TEST_HEADLESS_STALL_MS'
+          function Test-Names($file) {
+            $bytes = [IO.File]::ReadAllBytes($file)
+            $text = [Text.Encoding]::Unicode.GetString($bytes) + [Text.Encoding]::Unicode.GetString($bytes, 1, $bytes.Length - 1) + [Text.Encoding]::ASCII.GetString($bytes)
+            @($names | Where-Object { $text.Contains($_) })
+          }
+          $found = Test-Names 'C:\b\veyra-headless.exe'
+          if ($found.Count) { throw "veyra-headless.exe contains test switches: $($found -join ', ')" }
+          $control = Test-Names 'C:\b\veyra-headless-test.exe'
+          if ($control.Count -ne $names.Count) { throw "the check does not see the switches in veyra-headless-test.exe ($($control -join ', '))" }
+          Write-Host "veyra-headless.exe: no test switches; veyra-headless-test.exe: $($control.Count) found"
 
       - name: Upload headless test logs
         if: failure()

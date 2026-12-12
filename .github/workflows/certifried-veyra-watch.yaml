@@ -14,6 +14,9 @@ name: CertiFried Veyra upstream watch
 # certifried-<tag>-<n> is published with the portable zip and SHA256SUMS. Merging sync/<tag> into `certifried` stays a human
 # step (a fast-forward also carries the new CERTIFRIED_BASE).
 #
+# A red or timed-out build (or a failed push) leaves sync/<tag> on the fork and the watcher will not start that tag again:
+# delete the branch (git push origin --delete sync/<tag>) to retry.
+#
 # Nothing here writes to upstream: upstream is only read, over its public API and a public fetch.
 #
 # Secrets: pushing a branch whose commits touch .github/workflows is refused for the built-in GITHUB_TOKEN. Add a repository
@@ -68,7 +71,7 @@ jobs:
         run: |
           set -euo pipefail
           latest=$(gh release view -R "$UPSTREAM" --json tagName --jq .tagName)
-          case "$latest" in v[0-9]*.[0-9]*.[0-9]*) ;; *) echo "::error::unexpected upstream release tag '$latest'"; exit 1;; esac
+          if ! [[ $latest =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then echo "::error::refusing upstream release tag '${latest//[^[:print:]]/?}': not vMAJOR.MINOR.PATCH"; exit 1; fi
           base="$BASE_OVERRIDE"
           if [ -z "$base" ]; then
             # the recorded base lives on the certifried branch; before that branch has the file, use this checkout's copy
@@ -79,6 +82,7 @@ jobs:
             [ -n "$base" ] || base=$(cat CERTIFRIED_BASE 2>/dev/null || true)
           fi
           base=$(echo "$base" | tr -d '[:space:]')
+          if ! [[ $base =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then echo "::error::CERTIFRIED_BASE '${base//[^[:print:]]/?}' is not vMAJOR.MINOR.PATCH"; exit 1; fi
           [ -n "$base" ] || { echo "::error::no CERTIFRIED_BASE found"; exit 1; }
           newer=false
           if [ "$latest" != "$base" ] && [ "$(printf '%s\n%s\n' "$base" "$latest" | sort -V | tail -1)" = "$latest" ]; then newer=true; fi
@@ -130,6 +134,8 @@ jobs:
           REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
+          echo "::add-mask::$PUSH_TOKEN"
+          scrub() { sed "s|$PUSH_TOKEN|***|g; s|$(printf 'x-access-token:%s' "$PUSH_TOKEN" | base64 -w0)|***|g"; }
           git config user.name 'github-actions[bot]'
           git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
           branch="sync/$TAG"
@@ -139,7 +145,7 @@ jobs:
 
           open_issue() { # title, body: one open issue per title
             local n
-            n=$(gh issue list -R "$REPO" --state open --search "\"$1\" in:title" --json number,title --jq "[.[]|select(.title==\"$1\")][0].number // empty")
+            n=$(gh issue list -R "$REPO" --state open --search "\"$1\" in:title" --json number,title | jq -r --arg t "$1" '[.[]|select(.title==$t)][0].number // empty')
             if [ -z "$n" ]; then gh issue create -R "$REPO" --title "$1" --body "$2"; else echo "issue #$n already open"; fi
           }
 
@@ -162,9 +168,11 @@ jobs:
           sha=$(git rev-parse HEAD)
           echo "sha=$sha" >> "$GITHUB_OUTPUT"
 
-          if ! git push "https://x-access-token:${PUSH_TOKEN}@github.com/${REPO}.git" "$branch" 2>push.err; then
+          auth=$(printf 'x-access-token:%s' "$PUSH_TOKEN" | base64 -w0)
+          echo "::add-mask::$auth"
+          if ! git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic $auth" push "https://github.com/${REPO}.git" "$branch" 2>&1 | scrub > push.err; then
             cat push.err
-            open_issue "Veyra sync $TAG: cannot push sync branch" "Pushing \`$branch\` failed. If the message mentions workflow files, add a repository secret \`VEYRA_SYNC_TOKEN\` (fine-grained token for this repository with Contents, Workflows and Issues read/write); the built-in token may not push commits that touch .github/workflows. Secret present: $HAVE_PAT.
+            open_issue "Veyra sync $TAG: cannot push sync branch" "Pushing \`$branch\` failed. If the message mentions workflow files, add a repository secret \`VEYRA_SYNC_TOKEN\` (fine-grained token for this repository with Contents, Workflows and Issues read/write); the built-in token may not push commits that touch .github/workflows. Secret present: $HAVE_PAT. The branch was not created; nothing to delete.
 
           \`\`\`
           $(cat push.err)
@@ -177,7 +185,7 @@ jobs:
           # the push may start windows-build.yml itself (path filter); if it does not within ~2 minutes, dispatch it
           run=""
           for i in $(seq 1 12); do
-            run=$(gh run list -R "$REPO" -w windows-build.yml -b "$branch" --commit "$sha" -L 10 --json databaseId,event --jq '[.[]|select(.event=="push")][0].databaseId // empty')
+            run=$(gh run list -R "$REPO" -w windows-build.yml -b "$branch" --commit "$sha" -L 10 --json databaseId,event | jq -r '[.[]|select(.event=="push")][0].databaseId // empty')
             [ -n "$run" ] && break
             sleep 10
           done
@@ -185,7 +193,7 @@ jobs:
             gh workflow run windows-build.yml -R "$REPO" --ref "$branch"
             for i in $(seq 1 12); do
               sleep 10
-              run=$(gh run list -R "$REPO" -w windows-build.yml -b "$branch" --commit "$sha" -L 10 --json databaseId,event --jq '[.[]|select(.event=="workflow_dispatch")][0].databaseId // empty')
+              run=$(gh run list -R "$REPO" -w windows-build.yml -b "$branch" --commit "$sha" -L 10 --json databaseId,event | jq -r '[.[]|select(.event=="workflow_dispatch")][0].databaseId // empty')
               [ -n "$run" ] && break
             done
           fi
@@ -196,7 +204,7 @@ jobs:
             echo "result=green" >> "$GITHUB_OUTPUT"
           else
             echo "result=red" >> "$GITHUB_OUTPUT"
-            open_issue "Veyra sync $TAG: build or tests failed" "The Windows build of \`$branch\` failed (build, headless tests, shared-output tests or the shipped-exe check). Run: $GITHUB_SERVER_URL/$REPO/actions/runs/$run"
+            open_issue "Veyra sync $TAG: build or tests failed" "The Windows build of \`$branch\` failed (build, headless tests, shared-output tests or the shipped-exe check). \`$branch\` stays on the fork and the watcher will not retry this tag: delete the branch to retry (\`git push origin --delete $branch\`). Run: $GITHUB_SERVER_URL/$REPO/actions/runs/$run"
             exit 1
           fi
 
@@ -207,7 +215,8 @@ jobs:
     timeout-minutes: 30
     permissions:
       contents: write   # create the release and its tag
-      actions: read     # download the build artifact
+      actions: read     # download the build artifact, read the run
+      attestations: read # gh attestation verify
     steps:
       - name: Publish the fork prerelease
         env:
@@ -218,16 +227,24 @@ jobs:
           RUN_ID: ${{ needs.sync.outputs.run_id }}
         run: |
           set -euo pipefail
+          info=$(gh run view "$RUN_ID" -R "$REPO" --json headSha,conclusion,workflowName)
+          echo "$info"
+          echo "$info" | jq -e --arg sha "$SHA" '.headSha==$sha and .conclusion=="success" and (.workflowName|startswith("Windows build"))' >/dev/null \
+            || { echo "::error::run $RUN_ID is not a green windows-build of $SHA"; exit 1; }
           mkdir dl
           gh run download "$RUN_ID" -R "$REPO" -n veyra-windows-ci-no-gpu-runtimes -D dl
-          zip=$(ls dl/*.zip)
-          [ "$(ls dl/*.zip | wc -l)" = 1 ] || { echo "::error::expected one zip"; exit 1; }
+          shopt -s nullglob
+          zips=(dl/*.zip)
+          [ "${#zips[@]}" = 1 ] || { echo "::error::expected exactly one zip, found ${#zips[@]}"; exit 1; }
+          zip=${zips[0]}
           name=$(basename "$zip")
-          built=$(grep -F "  $name" dl/SHA256SUMS.txt | cut -d' ' -f1)
+          built=$(awk -v n="$name" '$2==n {print $1}' dl/SHA256SUMS.txt)
+          [[ $built =~ ^[0-9a-f]{64}$ ]] || { echo "::error::no unique digest for $name in the build's SHA256SUMS.txt"; exit 1; }
+          gh attestation verify "$zip" -R "$REPO" 
           mine=$(sha256sum "$zip" | cut -d' ' -f1)
           [ "$built" = "$mine" ] || { echo "::error::zip digest $mine does not match the build's $built"; exit 1; }
           printf '%s  %s\n' "$mine" "$name" > dl/SHA256SUMS
-          n=$(gh release list -R "$REPO" -L 200 --json tagName --jq "[.[]|select(.tagName|startswith(\"certifried-$TAG-\"))]|length")
+          n=$(gh release list -R "$REPO" -L 200 --json tagName | jq --arg p "certifried-$TAG-" '[.[]|select(.tagName|startswith($p))]|length')
           rel="certifried-$TAG-$((n + 1))"
           gh release create "$rel" "$zip" dl/SHA256SUMS -R "$REPO" --target "$SHA" --prerelease \
             --title "CertiFried build of Veyra $TAG (#$((n + 1)))" \

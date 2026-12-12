@@ -11,13 +11,14 @@
 #include <fstream>
 #include <iostream>
 #include <string>
+#include <thread>
 #include <vector>
 
 using namespace veyra::headless;
 
 namespace {
 int passed = 0, failed = 0;
-void check(bool ok, const char* what) {
+void check(bool ok, const std::string& what) {
     (ok ? passed : failed)++;
     std::cout << (ok ? "PASS " : "FAIL ") << what << '\n';
 }
@@ -152,6 +153,7 @@ int main() {
             ++calls;
             lastBody = r.body;
             if (r.path == "/status") return HttpResponse{200, R"({"state":"idle"})"};
+            if (r.path == "/slow") { Sleep(2000); return HttpResponse{200, "{}"}; }
             return HttpResponse{404, R"({"error":"not_found"})"};
         }, error), "server starts on an ephemeral port");
         const auto port = server.port();
@@ -209,20 +211,26 @@ int main() {
             closesocket(s);
             check(statusOf(out) == 404 && lastBody == R"({"name":"split"})", "socket: body split across packets");
         }
-        // A client that never finishes its headers is dropped, and the server goes on serving.
+        // A client that never finishes its headers neither delays other requests
+        // nor outlives its 5 s; a slow handler does not block the server either.
+        SOCKET stalled = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
         {
-            SOCKET s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
             sockaddr_in a{};
             a.sin_family = AF_INET;
             a.sin_port = htons(port);
             inet_pton(AF_INET, "127.0.0.1", &a.sin_addr);
-            connect(s, reinterpret_cast<sockaddr*>(&a), sizeof(a));
-            send(s, "GET /status HTTP/1.1\r\n", 22, 0);
+            connect(stalled, reinterpret_cast<sockaddr*>(&a), sizeof(a));
+            send(stalled, "GET /status HTTP/1.1\r\n", 22, 0);
+            std::string slow;
+            std::thread slowClient([&] { slow = roundTrip(port, request("GET", "/slow", host, auth)); });
+            Sleep(100);
             const auto t0 = std::chrono::steady_clock::now();
             const auto served = roundTrip(port, request("GET", "/status", host, auth));
             const double waited = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-            closesocket(s);
-            check(statusOf(served) == 200 && waited < 8.0, "socket: a stalled client times out and the next request is served");
+            check(statusOf(served) == 200 && waited < 0.5,
+                  "socket: a stalled client and a slow handler do not delay another request (" + std::to_string(waited) + " s)");
+            slowClient.join();
+            check(statusOf(slow) == 200, "socket: the slow handler still answers");
         }
         // The listener holds 127.0.0.1:<port> exclusively.
         {
@@ -235,7 +243,15 @@ int main() {
             closesocket(probe);
             check(taken, "socket: the port is held on 127.0.0.1");
         }
-        server.stop();
+        // stop() with the stalled client still connected: its connection is shut down,
+        // so stop() returns at once instead of waiting out the 5 s request limit.
+        const auto stopAt = std::chrono::steady_clock::now();
+        const bool stopped = server.stop(std::chrono::milliseconds(1000));
+        const double stopSeconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - stopAt).count();
+        check(stopped && stopSeconds < 0.5, "stop with a stalled client connected returns at once (" + std::to_string(stopSeconds) + " s)");
+        char probe = 0;
+        check(recv(stalled, &probe, 1, 0) <= 0, "the stalled client's connection was closed by stop");
+        closesocket(stalled);
         check(roundTrip(port, request("GET", "/status", host, auth)).empty(), "stopped server refuses connections");
     }
     std::cout << passed << " passed, " << failed << " failed\n";

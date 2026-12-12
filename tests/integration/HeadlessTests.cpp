@@ -5,13 +5,16 @@
 // own integration tests use (captureReplayForTest), fed a generated Y4M pattern;
 // the GPU is WARP on CI (VEYRA_TEST_ALLOW_WARP). No capture card or NGX needed.
 //
-//   veyra_headless_tests.exe [--exe <veyra-headless.exe>] [--work <folder>]
+//   veyra_headless_tests.exe [--exe <veyra-headless-test.exe>] [--work <folder>]
+// The test build of the program (VEYRA_ENABLE_TEST_SWITCHES) honours the
+// VEYRA_TEST_* switches this test sets; the shipped veyra-headless.exe does not.
 //   veyra_headless_tests.exe --idle-parent      (internal: a parent to kill)
 #include "../../apps/veyra-headless/HeadlessControl.h"
 
 #include "veyra/base/InstanceWindow.h"
 #include "veyra/engine/EffectChain.h"
 #include "veyra/engine/PresetLibrary.h"
+#include "veyra/engine/PresetStore.h"
 #include "veyra/engine/SharedFrameHeader.h"
 
 #include <ws2tcpip.h>
@@ -23,6 +26,7 @@
 #include <fstream>
 #include <functional>
 #include <iostream>
+#include <map>
 #include <random>
 #include <string>
 #include <thread>
@@ -227,6 +231,31 @@ bool waitFor(const std::function<bool()>& condition, std::chrono::milliseconds l
     return condition();
 }
 
+std::string readFile(const fs::path& file) {
+    std::ifstream in(file, std::ios::binary);
+    return std::string((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+}
+
+// Connects and sends half a request line, then stays silent.
+SOCKET connectStalled(uint16_t port) {
+    SOCKET s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    sockaddr_in a{};
+    a.sin_family = AF_INET;
+    a.sin_port = htons(port);
+    inet_pton(AF_INET, "127.0.0.1", &a.sin_addr);
+    connect(s, reinterpret_cast<sockaddr*>(&a), sizeof(a));
+    send(s, "GET /status HTTP/1.1\r\n", 22, 0);
+    return s;
+}
+
+// Names and write times of a folder's files, without the log.
+std::map<std::wstring, fs::file_time_type> snapshotFolder(const fs::path& dir) {
+    std::map<std::wstring, fs::file_time_type> out;
+    for (const auto& e : fs::directory_iterator(dir))
+        if (e.path().filename() != L"headless.log") out[e.path().filename().wstring()] = e.last_write_time();
+    return out;
+}
+
 bool logClean(const fs::path& log, const std::string& token) {
     std::ifstream in(log, std::ios::binary);
     const std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
@@ -257,14 +286,14 @@ int wmain(int argc, wchar_t** argv) {
         GetModuleFileNameW(nullptr, path, MAX_PATH);
         self = path;
     }
-    fs::path exe = self.parent_path() / L"veyra-headless.exe";
+    fs::path exe = self.parent_path() / L"veyra-headless-test.exe";
     fs::path work = fs::temp_directory_path() / (L"veyra-headless-it-" + std::to_wstring(GetCurrentProcessId()));
     for (int i = 1; i + 1 < argc; i += 2) {
         if (std::wstring_view(argv[i]) == L"--exe") exe = argv[i + 1];
         else if (std::wstring_view(argv[i]) == L"--work") work = argv[i + 1];
     }
     if (!fs::exists(exe)) {
-        std::cout << "veyra-headless.exe not found: " << exe.string() << std::endl;
+        std::cout << "veyra-headless-test.exe not found: " << exe.string() << std::endl;
         return 2;
     }
     WSADATA wsa{};
@@ -273,6 +302,7 @@ int wmain(int argc, wchar_t** argv) {
     fs::remove_all(work, ec);
     fs::create_directories(work / L"data1");
     fs::create_directories(work / L"data2");
+    fs::create_directories(work / L"data3");
     const auto pattern = work / L"pattern.y4m";
     // 256x144 at 30 fps for 40 s: longer than the test, so the end of the file
     // never stands in for a stop.
@@ -316,8 +346,14 @@ int wmain(int argc, wchar_t** argv) {
 
         const auto presets = http(port, "GET", "/presets", token);
         check(presets.status == 200 && presets.body.find(headless::utf8(kPresetName)) != std::string::npos, "presets lists the profile's preset: " + presets.body);
-        const auto devices = http(port, "GET", "/devices", token);
-        check(devices.status == 200 && devices.body.find("test-replay") != std::string::npos, "devices lists the test source: " + devices.body);
+        auto devices = http(port, "GET", "/devices", token);
+        check(devices.status == 200 && devices.json() && devices.json()->find("stale") && devices.json()->find("refreshing"),
+              "devices answers from its cache with stale/refreshing flags: " + devices.body);
+        check(waitFor([&] {
+                  devices = http(port, "GET", "/devices", token);
+                  return devices.body.find("test-replay") != std::string::npos && devices.body.find("\"refreshing\":false") != std::string::npos;
+              }, 5s),
+              "devices lists the test source after the background refresh: " + devices.body);
 
         check(http(port, "POST", "/preset", token, {}, R"({"name":"no such preset"})").status == 404, "unknown preset gets 404");
         auto applied = http(port, "POST", "/preset", token, {}, "{\"name\":" + headless::jsonQuote(headless::utf8(kPresetName)) + "}");
@@ -328,7 +364,7 @@ int wmain(int argc, wchar_t** argv) {
         // start -> running within 10 s
         const auto started = Clock::now();
         auto reply = http(port, "POST", "/start", token, {}, "{}");
-        check(reply.status == 200, "start accepted: " + reply.body);
+        check(reply.status == 202 && reply.field("state") == "starting", "start answers 202 at once with state starting: " + reply.body);
         const bool running = waitFor([&] { return http(port, "GET", "/status", token).field("state") == "running"; }, 10s);
         check(running, std::format("status shows running within 10 s ({:.1f} s)", seconds(started)));
         if (!running) std::cout << "status: " << http(port, "GET", "/status", token).body << std::endl;
@@ -345,6 +381,7 @@ int wmain(int argc, wchar_t** argv) {
               "status reports the shared frame size: " + status.body);
         check(status.field("device") == "Test pattern (file replay)", "status names the device");
         check(waitFor([&] { return http(port, "GET", "/status", token).number("fps") > 0; }, 4s), "status reports a measured fps");
+        check(fs::exists(data / L"ui-session.v1"), "the start is remembered in Veyra's ui-session.v1");
 
         // stop -> counter stops
         reply = http(port, "POST", "/stop", token);
@@ -376,8 +413,14 @@ int wmain(int argc, wchar_t** argv) {
             check(waitFor([&] { return http(port, "GET", "/status", token).field("state") == "idle"; }, 5s), "stopped again");
         }
 
+        // A client that connects and never finishes its request: other requests are
+        // still answered at once, and it does not hold up the exit.
+        const SOCKET stalled = connectStalled(port);
+        const auto statusAt = Clock::now();
+        check(http(port, "GET", "/status", token).status == 200 && seconds(statusAt) < 0.5,
+              std::format("status answers at once while a client stalls ({:.3f} s)", seconds(statusAt)));
         reply = http(port, "POST", "/quit", token);
-        check(reply.status == 200, "quit accepted");
+        check(reply.status == 200, "quit accepted (with the stalled client still connected)");
         const auto quitAt = Clock::now();
         const bool quit = WaitForSingleObject(child.process, 2000) == WAIT_OBJECT_0;
         check(quit, std::format("quit exits within 2 s ({:.2f} s)", seconds(quitAt)));
@@ -386,6 +429,7 @@ int wmain(int argc, wchar_t** argv) {
         check(code == 0, "quit exit code 0");
         check(header.producer() == 0, "header producerAlive is 0 after exit");
         check(logClean(data / L"headless.log", token), "headless.log exists and never contains the token");
+        closesocket(stalled);
     }
 
     // --- run 2: autoResume from the window's preferences, parent-pid exit ---------
@@ -395,6 +439,9 @@ int wmain(int argc, wchar_t** argv) {
             std::ofstream prefs(data / L"qml-preferences.v1.json", std::ios::binary);
             prefs << R"({"autoResume": true, "lastSource": {"kind": "capture", "label": "Test"}})";
         }
+        // A ui-session.v1 this build cannot read: it must survive untouched.
+        const std::string damaged = "not a Veyra ui session\n";
+        { std::ofstream(data / L"ui-session.v1", std::ios::binary) << damaged; }
         STARTUPINFOW si{sizeof(si)};
         PROCESS_INFORMATION parent{};
         std::wstring command = L"\"" + self.wstring() + L"\" --idle-parent";
@@ -412,6 +459,7 @@ int wmain(int argc, wchar_t** argv) {
                   "autoResume with a capture lastSource starts without /start");
             const auto before = header.frames();
             check(waitFor([&] { return header.frames() >= before + 10; }, 5s), "frames flow after autoResume");
+            check(readFile(data / L"ui-session.v1") == damaged, "an unreadable ui-session.v1 is not overwritten by a start");
             const auto prefsBefore = fs::last_write_time(data / L"qml-preferences.v1.json");
             TerminateProcess(parent.hProcess, 0);
             const auto killed = Clock::now();
@@ -423,6 +471,75 @@ int wmain(int argc, wchar_t** argv) {
         }
         TerminateProcess(parent.hProcess, 0);
         CloseHandle(parent.hProcess);
+    }
+
+    // --- run 3: the window open at start-up, a slow driver, stop during a start ----
+    // VEYRA_TEST_HEADLESS_STALL_MS makes every start preparation and device listing
+    // wait 4 s first, like a capture driver that does not answer.
+    {
+        const auto data = work / L"data3";
+        {
+            std::ofstream prefs(data / L"qml-preferences.v1.json", std::ios::binary);
+            prefs << R"({"autoResume": true, "lastSource": {"kind": "capture", "label": "Test"}})";
+        }
+        // An older preset store the window would migrate into presets.v1 at its start.
+        {
+            engine::PresetStore legacy(data / L"user-presets.v1");
+            check(legacy.put(L"Legacy preset", engine::EnhancementSettings{}), "seed a legacy preset store");
+        }
+        const HANDLE lock = CreateMutexW(nullptr, TRUE, instance::profileKey(data).c_str());
+        SetEnvironmentVariableW(L"VEYRA_TEST_HEADLESS_STALL_MS", L"4000");
+        const auto session = randomHex(16);
+        Child child;
+        const auto launchArgs = L"--session " + headless::wide(session) + L" --control-port 0 --data-dir \"" + data.wstring() + L"\"";
+        const bool ready = check(launch(exe, launchArgs, token, child), "third instance ready while the window holds the profile");
+        SetEnvironmentVariableW(L"VEYRA_TEST_HEADLESS_STALL_MS", nullptr);
+        if (ready) {
+            Header header(session);
+            const auto port = child.port;
+            check(waitFor([&] { return http(port, "GET", "/status", token).field("state") == "device_busy"; }, 3s),
+                  "autoResume waits as device_busy while the window is open");
+            const auto folder = snapshotFolder(data);
+            const auto presetsAt = Clock::now();
+            const auto presets = http(port, "GET", "/presets", token);
+            check(presets.status == 200 && seconds(presetsAt) < 0.5, "presets answers at once: " + presets.body);
+            check(!fs::exists(data / L"presets.v1") && snapshotFolder(data) == folder,
+                  "no preset migration or other write while the window is open (presets read only)");
+
+            ReleaseMutex(lock);
+            CloseHandle(lock);
+            check(waitFor([&] { return http(port, "GET", "/status", token).field("state") == "starting"; }, 4s),
+                  "once the window closes the waiting start is prepared (state starting)");
+            const auto busyAt = Clock::now();
+            const auto during = http(port, "GET", "/status", token);
+            check(during.field("state") == "starting" && seconds(busyAt) < 0.3,
+                  std::format("status answers at once while the driver is stuck ({:.3f} s)", seconds(busyAt)));
+            auto reply = http(port, "POST", "/stop", token);
+            check(reply.status == 200 && reply.field("state") == "idle", "stop during the start preparation: " + reply.body);
+            // The stuck preparation finishes after 4 s; it must not open the device.
+            std::this_thread::sleep_for(5500ms);
+            const auto after = http(port, "GET", "/status", token);
+            check(after.field("state") == "idle" && header.frames() == 0 && header.status() == engine::kSharedFrameNoSignal,
+                  "a stopped start never opens the device: " + after.body);
+
+            reply = http(port, "POST", "/start", token, {}, "{}");
+            check(reply.status == 202, "start answers 202 at once while the driver is stuck: " + reply.body);
+            const auto devicesAt = Clock::now();
+            const auto devices = http(port, "GET", "/devices", token);
+            check(devices.status == 200 && seconds(devicesAt) < 0.5, "devices answers at once while the driver is stuck: " + devices.body);
+            const SOCKET stalled = connectStalled(port);
+            reply = http(port, "POST", "/quit", token);
+            const auto quitAt = Clock::now();
+            const bool quit = WaitForSingleObject(child.process, 2000) == WAIT_OBJECT_0;
+            check(reply.status == 200 && quit,
+                  std::format("quit during a stuck driver call, with a stalled client, exits within 2 s ({:.2f} s)", seconds(quitAt)));
+            check(header.producer() == 0, "header producerAlive is 0 after that exit");
+            check(logClean(data / L"headless.log", token), "third headless.log never contains the token");
+            closesocket(stalled);
+        } else {
+            ReleaseMutex(lock);
+            CloseHandle(lock);
+        }
     }
 
     std::cout << passed << " passed, " << failures << " failed" << std::endl;

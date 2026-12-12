@@ -588,11 +588,11 @@ target_compile_features(veyra_headless_control_tests PRIVATE cxx_std_20)
 target_link_libraries(veyra_headless_control_tests PRIVATE veyra_base ws2_32)
 veyra_apply_warnings(veyra_headless_control_tests)
 add_test(NAME veyra_headless_control COMMAND veyra_headless_control_tests)
-# The integration test drives a built veyra-headless.exe as a child process
+# The integration test drives a built veyra-headless-test.exe as a child process
 # (file replay on WARP; tests/integration/HeadlessTests.cpp). It links no engine.
-# PresetLibrary/EffectChain seed a preset in the test profile (as veyra_hdr_tuning_tests).
+# PresetLibrary/PresetStore/EffectChain seed presets in the test profiles.
 add_executable(veyra_headless_tests tests/integration/HeadlessTests.cpp apps/veyra-headless/HeadlessControl.cpp
-  src/engine/PresetLibrary.cpp src/engine/EffectChain.cpp)
+  src/engine/PresetLibrary.cpp src/engine/PresetStore.cpp src/engine/EffectChain.cpp)
 target_compile_features(veyra_headless_tests PRIVATE cxx_std_20)
 target_link_libraries(veyra_headless_tests PRIVATE veyra_base ws2_32)
 target_link_options(veyra_headless_tests PRIVATE /STACK:33554432)
@@ -2185,7 +2185,20 @@ add_executable(veyra_sr_reconstruction_tests tests/integration/SrReconstructionT
   target_include_directories(veyra_headless PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/apps/veyra/ui)
   target_link_libraries(veyra_headless PRIVATE veyra_engine ws2_32)
   # No veyra_apply_warnings: the engine headers are not /W4 /WX clean (PreviewView.h).
-  add_dependencies(veyra_headless_tests veyra_headless)
+  # The test build of the same program: it alone honours VEYRA_TEST_ALLOW_WARP,
+  # VEYRA_TEST_HEADLESS_REPLAY and VEYRA_TEST_HEADLESS_STALL_MS. veyra-headless.exe
+  # never has that code (the CI checks its bytes); only veyra-headless.exe is shipped.
+  option(VEYRA_ENABLE_TEST_SWITCHES "Also build veyra-headless-test.exe with test-only switches (CI tests; never shipped)" OFF)
+  if(VEYRA_ENABLE_TEST_SWITCHES)
+    add_executable(veyra_headless_test WIN32 apps/veyra-headless/main.cpp apps/veyra-headless/HeadlessControl.cpp)
+    set_target_properties(veyra_headless_test PROPERTIES OUTPUT_NAME veyra-headless-test)
+    target_compile_features(veyra_headless_test PRIVATE cxx_std_20)
+    target_compile_options(veyra_headless_test PRIVATE /utf-8)
+    target_compile_definitions(veyra_headless_test PRIVATE VEYRA_HEADLESS_TEST_SWITCHES=1)
+    target_include_directories(veyra_headless_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/apps/veyra/ui)
+    target_link_libraries(veyra_headless_test PRIVATE veyra_engine ws2_32)
+    add_dependencies(veyra_headless_tests veyra_headless_test)
+  endif()
   add_executable(veyra_vfg_export_probe tests/integration/VfgExportProbe.cpp)
   target_compile_features(veyra_vfg_export_probe PRIVATE cxx_std_20)
   target_compile_options(veyra_vfg_export_probe PRIVATE /utf-8)

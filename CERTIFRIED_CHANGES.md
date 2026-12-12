@@ -26,10 +26,15 @@ THIRD_PARTY_NOTICES.md).
   to SDR. It reads Veyra's own settings (presets, chain session, capture preferences, last capture session; only
   `lastSource` and `autoResume` from the window's QML preferences, read-only) and saves changes to the same files, so
   the Veyra window sees them. While the Veyra window holds the profile it does not open the capture device and reports
-  "device busy", starting once the window closes. It exits within 2 s when its parent process ends. Two test-only
-  environment switches: `VEYRA_TEST_ALLOW_WARP` lets the engine use the software adapter (CI has no GPU) and
-  `VEYRA_TEST_HEADLESS_REPLAY` replays a file through the live capture scheduler instead of a capture card. The
-  Windows CI builds it, runs its tests on WARP and adds it to the portable package. Files:
-  `apps/veyra-headless/main.cpp`, `apps/veyra-headless/HeadlessControl.h`, `apps/veyra-headless/HeadlessControl.cpp`,
-  `tests/unit/HeadlessControlTests.cpp`, `tests/integration/HeadlessTests.cpp`, `src/gfx/D3D12DeviceContext.cpp`,
+  "device busy", starting once the window closes. It ends within 2 s of `/quit` or of its parent process ending,
+  even with a driver call or a request still running. No request waits on a capture driver (starts are prepared and
+  devices listed in the background). A separate test build, `veyra-headless-test.exe` (CMake option
+  `VEYRA_ENABLE_TEST_SWITCHES`, never shipped), alone honours three test switches: `VEYRA_TEST_ALLOW_WARP` (the
+  engine may use the software adapter through `gfx::setSoftwareAdapterAllowedForTests`; CI has no GPU),
+  `VEYRA_TEST_HEADLESS_REPLAY` (a file replayed through the live capture scheduler instead of a capture card) and
+  `VEYRA_TEST_HEADLESS_STALL_MS` (a stuck driver). The Windows CI builds both, runs the tests on WARP against the
+  test build, checks that the shipped exe contains none of the switches, and adds `veyra-headless.exe` to the
+  portable package. Files: `apps/veyra-headless/main.cpp`, `apps/veyra-headless/HeadlessControl.h`,
+  `apps/veyra-headless/HeadlessControl.cpp`, `tests/unit/HeadlessControlTests.cpp`,
+  `tests/integration/HeadlessTests.cpp`, `include/veyra/gfx/D3D12DeviceContext.h`, `src/gfx/D3D12DeviceContext.cpp`,
   `CMakeLists.txt`, `.github/workflows/windows-build.yml`.

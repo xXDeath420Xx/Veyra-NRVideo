@@ -7,6 +7,7 @@
 #include <charconv>
 #include <chrono>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <iterator>
@@ -474,78 +475,120 @@ std::string formatResponse(const HttpResponse& r) {
     return out + r.body;
 }
 
-ControlServer::ControlServer() = default;
-ControlServer::~ControlServer() { stop(); }
+ControlServer::ControlServer() : stopEvent_(CreateEventW(nullptr, TRUE, FALSE, nullptr)) {}
+ControlServer::~ControlServer() {
+    // A handler that never returns would use this object after it is gone.
+    if (!stop(std::chrono::seconds(30))) std::abort();
+    if (stopEvent_) CloseHandle(stopEvent_);
+}
 
 bool ControlServer::start(uint16_t port, std::string token, HttpHandler handler, std::string& errorText) {
-    if (listener_ != INVALID_SOCKET) { errorText = "already listening"; return false; }
+    if (listener_ != INVALID_SOCKET || acceptThread_.joinable()) { errorText = "already listening"; return false; }
     if (!validToken(token)) { errorText = "invalid token"; return false; }
+    if (!stopEvent_) { errorText = "event creation failed"; return false; }
+    ResetEvent(stopEvent_);
     WSADATA data{};
     if (WSAStartup(MAKEWORD(2, 2), &data) != 0) { errorText = "WSAStartup failed"; return false; }
     wsa_ = true;
-    listener_ = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-    if (listener_ == INVALID_SOCKET) { errorText = "socket failed " + std::to_string(WSAGetLastError()); stop(); return false; }
+    const SOCKET listener = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (listener == INVALID_SOCKET) { errorText = "socket failed " + std::to_string(WSAGetLastError()); stop(); return false; }
+    listener_ = listener;
     BOOL exclusive = TRUE;
-    setsockopt(listener_, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, reinterpret_cast<const char*>(&exclusive), sizeof(exclusive));
+    setsockopt(listener, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, reinterpret_cast<const char*>(&exclusive), sizeof(exclusive));
     sockaddr_in address{};
     address.sin_family = AF_INET;
     address.sin_port = htons(port);
     address.sin_addr.s_addr = htonl(INADDR_LOOPBACK); // 127.0.0.1 only
-    if (bind(listener_, reinterpret_cast<sockaddr*>(&address), sizeof(address)) != 0 || listen(listener_, 8) != 0) {
+    if (bind(listener, reinterpret_cast<sockaddr*>(&address), sizeof(address)) != 0 || listen(listener, 16) != 0) {
         errorText = "cannot listen on 127.0.0.1:" + std::to_string(port) + " (" + std::to_string(WSAGetLastError()) + ")";
         stop();
         return false;
     }
     int length = sizeof(address);
-    getsockname(listener_, reinterpret_cast<sockaddr*>(&address), &length);
+    getsockname(listener, reinterpret_cast<sockaddr*>(&address), &length);
     port_ = ntohs(address.sin_port);
     token_ = std::move(token);
     handler_ = std::move(handler);
     stopping_ = false;
-    thread_ = std::thread([this] { run(); });
+    {
+        std::lock_guard lock(mutex_);
+        accepting_ = true;
+    }
+    acceptThread_ = std::thread([this] { acceptLoop(); });
     return true;
 }
 
-void ControlServer::stop() {
+bool ControlServer::stop(std::chrono::milliseconds timeout) {
     stopping_ = true;
-    if (listener_ != INVALID_SOCKET) {
-        closesocket(listener_); // wakes accept()
-        listener_ = INVALID_SOCKET;
-    }
-    if (thread_.joinable() && thread_.get_id() != std::this_thread::get_id()) thread_.join();
+    if (const SOCKET listener = listener_.exchange(INVALID_SOCKET); listener != INVALID_SOCKET) closesocket(listener); // wakes accept()
+    if (stopEvent_) SetEvent(stopEvent_); // wakes every connection wait; each closes its own socket
+    std::unique_lock lock(mutex_);
+    const bool done = changed_.wait_for(lock, timeout, [this] { return !accepting_ && workers_ == 0; });
+    lock.unlock();
+    if (!done) return false;
+    if (acceptThread_.joinable()) acceptThread_.join();
     if (wsa_) {
         WSACleanup();
         wsa_ = false;
     }
     if (!token_.empty()) SecureZeroMemory(token_.data(), token_.size());
     token_.clear();
+    return true;
 }
 
-void ControlServer::run() {
+void ControlServer::acceptLoop() {
     for (;;) {
         const SOCKET listener = listener_;
-        if (listener == INVALID_SOCKET) return;
-        SOCKET client = accept(listener, nullptr, nullptr);
+        const SOCKET client = listener == INVALID_SOCKET ? INVALID_SOCKET : accept(listener, nullptr, nullptr);
         if (client == INVALID_SOCKET) {
-            if (stopping_) return;
+            if (stopping_ || listener_ == INVALID_SOCKET) break;
             Sleep(10);
             continue;
         }
-        // One request per connection, bounded in size and in time.
-        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(kRequestSeconds);
-        std::string raw;
-        bool complete = false, timedOut = false;
-        size_t need = 0;
-        char buffer[4096];
+        std::unique_lock lock(mutex_);
+        if (stopping_ || workers_ >= kMaxConnections) {
+            lock.unlock();
+            if (!stopping_) sendAll(client, formatResponse(error(503, "too many connections")));
+            shutdown(client, SD_BOTH);
+            closesocket(client);
+            continue;
+        }
+        ++workers_;
+        lock.unlock();
+        try {
+            std::thread([this, client] { serve(client); }).detach();
+        } catch (...) {
+            lock.lock();
+            --workers_;
+            lock.unlock();
+            closesocket(client);
+        }
+    }
+    std::lock_guard lock(mutex_);
+    accepting_ = false;
+    changed_.notify_all();
+}
+
+void ControlServer::serve(SOCKET client) {
+    // One request per connection, bounded in size and in time. The wait also
+    // ends when stop() sets stopEvent_ (select() would not wake for that).
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(kRequestSeconds);
+    const WSAEVENT readable = WSACreateEvent();
+    std::string raw;
+    bool complete = false, timedOut = false;
+    size_t need = 0;
+    char buffer[4096];
+    if (readable != WSA_INVALID_EVENT && WSAEventSelect(client, readable, FD_READ | FD_CLOSE) == 0) {
         for (;;) {
             const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - std::chrono::steady_clock::now()).count();
             if (left <= 0) { timedOut = true; break; }
-            fd_set readable;
-            FD_ZERO(&readable);
-            FD_SET(client, &readable);
-            timeval wait{long(left / 1000), long((left % 1000) * 1000)};
-            if (select(0, &readable, nullptr, nullptr, &wait) <= 0) { timedOut = true; break; }
+            const HANDLE waits[2] = {readable, stopEvent_};
+            const DWORD woke = WSAWaitForMultipleEvents(2, waits, FALSE, DWORD(left), FALSE);
+            if (woke == WSA_WAIT_TIMEOUT) { timedOut = true; break; }
+            if (woke != WSA_WAIT_EVENT_0) break; // stopping, or a failed wait
+            WSAResetEvent(readable);
             const int n = recv(client, buffer, sizeof(buffer), 0);
+            if (n == SOCKET_ERROR && WSAGetLastError() == WSAEWOULDBLOCK) continue;
             if (n <= 0) break;
             raw.append(buffer, size_t(n));
             if (!need) {
@@ -561,6 +604,13 @@ void ControlServer::run() {
             }
             if (raw.size() >= need) { complete = true; break; }
         }
+        // Back to a blocking socket for the reply.
+        WSAEventSelect(client, nullptr, 0);
+        u_long blocking = 0;
+        ioctlsocket(client, FIONBIO, &blocking);
+    }
+    if (readable != WSA_INVALID_EVENT) WSACloseEvent(readable);
+    if (!stopping_) {
         if (complete || (!raw.empty() && !timedOut)) {
             if (raw.size() > kMaxHeaderBytes + kMaxBodyBytes + 4) raw.resize(kMaxHeaderBytes + kMaxBodyBytes + 4);
             const auto response = complete ? handle(raw) : error(400, "incomplete request");
@@ -568,9 +618,12 @@ void ControlServer::run() {
         } else if (timedOut && !raw.empty()) {
             sendAll(client, formatResponse(error(408, "request timeout")));
         }
-        shutdown(client, SD_BOTH);
-        closesocket(client);
     }
+    shutdown(client, SD_BOTH);
+    closesocket(client);
+    std::lock_guard lock(mutex_);
+    --workers_;
+    changed_.notify_all();
 }
 
 HttpResponse ControlServer::handle(std::string_view raw) const {

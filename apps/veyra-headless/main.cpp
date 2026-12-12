@@ -8,22 +8,29 @@
 // The token is one line on stdin. The ready line {"ready":true,"port":<p>} goes to
 // stdout, which is then closed; logs go to <dataDir>\headless.log (never the token).
 //
-// Routes (HeadlessControl.h has the request rules):
+// Routes (HeadlessControl.h has the request rules). No request waits on a
+// capture driver: driver work runs on background threads.
 //   GET  /status   {state, device, preset, fps, width, height, statusText}
-//   GET  /devices  {"devices":[{"id","name","selected"}]}
+//   GET  /devices  {"devices":[{"id","name","selected"}],"stale":bool,"refreshing":bool}
+//                  (a cached list; a refresh starts in the background when it is old)
 //   GET  /presets  {"presets":[names]}
-//   POST /start    {"device"?: id or name, "preset"?: name}
-//   POST /stop
+//   POST /start    {"device"?: id or name, "preset"?: name} -> 202, state "starting"
+//                  (200 with state "device_busy" while the Veyra window is open)
+//   POST /stop     also cancels a start still being prepared
 //   POST /preset   {"name": name}
-//   POST /quit
+//   POST /quit     the process ends within 2 s
 // Settings changed here go to Veyra's own files (capture-preferences.v1,
-// chain-session.v1, ui-session.v1), so the Veyra window sees them. The window's
-// qml-preferences.v1.json is only read (lastSource, autoResume).
+// chain-session.v1, ui-session.v1), so the Veyra window sees them; a file this
+// build could not read is never overwritten. The window's qml-preferences.v1.json
+// and presets.v1 are only read.
 //
-// Test hooks (CI on WARP; never set by the app):
-//   VEYRA_TEST_HEADLESS_REPLAY=<file>  /start replays that file through the live
-//                                      capture scheduler instead of a capture card
+// Test switches exist only in veyra-headless-test.exe (VEYRA_HEADLESS_TEST_SWITCHES,
+// CMake option VEYRA_ENABLE_TEST_SWITCHES); veyra-headless.exe has no such code:
 //   VEYRA_TEST_ALLOW_WARP=1            the engine may use the software adapter
+//   VEYRA_TEST_HEADLESS_REPLAY=<file>  starts replay that file through the live
+//                                      capture scheduler instead of a capture card
+//   VEYRA_TEST_HEADLESS_STALL_MS=<ms>  each start preparation and device listing
+//                                      first waits this long (a stuck driver)
 #include "HeadlessControl.h"
 
 #include "CapturePreferenceStore.h"
@@ -33,14 +40,17 @@
 #include "veyra/engine/EngineController.h"
 #include "veyra/engine/PresetLibrary.h"
 #include "veyra/engine/SharedFrameHeader.h"
+#include "veyra/gfx/D3D12DeviceContext.h"
 #include "veyra/source/CaptureCardSource.h"
 #include "veyra/source/WasapiAudioInput.h"
 #include "veyra/ui/PlayerUiFacade.h"
 
+#include <io.h>
 #include <shellapi.h>
 
 #include <chrono>
 #include <cmath>
+#include <cstdio>
 #include <format>
 #include <future>
 #include <memory>
@@ -55,13 +65,15 @@ using headless::utf8;
 using headless::wide;
 
 namespace {
+using Clock = std::chrono::steady_clock;
 constexpr UINT kCommandMessage = WM_APP + 1;
 constexpr UINT kQuitMessage = WM_APP + 2;
 constexpr UINT_PTR kTickTimer = 1;
 constexpr wchar_t kReplayDeviceId[] = L"test-replay";
 constexpr wchar_t kReplayDeviceName[] = L"Test pattern (file replay)";
 constexpr char kBusyText[] = "Veyra's window is open. Close it to use Veyra inside CertiFried Studio.";
-constexpr auto kShutdownBudget = std::chrono::milliseconds(1500); // the app's limit is 2 s
+constexpr auto kExitBudget = std::chrono::milliseconds(1800); // the app's limit is 2 s
+constexpr uint64_t kDeviceCacheMs = 5000;
 
 HttpResponse failure(int status, std::string_view code, std::string_view message) {
     return {status, "{\"ok\":false,\"error\":" + jsonQuote(code) + ",\"message\":" + jsonQuote(message) + "}"};
@@ -71,10 +83,46 @@ std::string stringMember(const headless::JsonValue& body, std::string_view key) 
     return v && v->string() ? *v->string() : std::string{};
 }
 
+#ifdef VEYRA_HEADLESS_TEST_SWITCHES
 std::wstring environment(const wchar_t* name) {
     wchar_t value[4096]{};
     const DWORD n = GetEnvironmentVariableW(name, value, DWORD(std::size(value)));
     return n > 0 && n < std::size(value) ? std::wstring(value, n) : std::wstring{};
+}
+std::wstring testReplayFile() { return environment(L"VEYRA_TEST_HEADLESS_REPLAY"); }
+void testStall() {
+    const auto ms = environment(L"VEYRA_TEST_HEADLESS_STALL_MS");
+    if (!ms.empty()) Sleep(DWORD(std::wcstoul(ms.c_str(), nullptr, 10)));
+}
+void applyTestAdapterSwitch() {
+    if (!environment(L"VEYRA_TEST_ALLOW_WARP").empty()) gfx::setSoftwareAdapterAllowedForTests(true);
+}
+#else
+std::wstring testReplayFile() { return {}; }
+void testStall() {}
+void applyTestAdapterSwitch() {}
+#endif
+
+// --- the 2 s exit -------------------------------------------------------------
+// Armed once by /quit, the parent's exit or the end of the message loop. Shutdown
+// works against this deadline; at the deadline the process ends whatever is
+// still running (a driver call, a request thread).
+std::atomic<bool> g_exitArmed{false};
+std::atomic<int64_t> g_exitByMs{0};
+int64_t nowMs() { return std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now().time_since_epoch()).count(); }
+std::chrono::milliseconds exitTimeLeft(int64_t marginMs) {
+    return std::chrono::milliseconds(std::max<int64_t>(0, g_exitByMs.load() - marginMs - nowMs()));
+}
+void armExitDeadline(const char* why) {
+    if (g_exitArmed.exchange(true)) return;
+    g_exitByMs = nowMs() + kExitBudget.count();
+    log::info("headless", std::string("exiting: ") + why);
+    std::thread([] {
+        Sleep(DWORD(exitTimeLeft(0).count()));
+        log::warn("headless", "exit deadline reached; ending the process");
+        Logger::instance().flush();
+        TerminateProcess(GetCurrentProcess(), 0);
+    }).detach();
 }
 
 // The Veyra window owns its profile through a named mutex (ProfileInstance). The
@@ -104,7 +152,7 @@ struct ComScope {
     ~ComScope() { if (SUCCEEDED(hr)) CoUninitialize(); }
 };
 
-// What /start resolved to: the engine path to open and what to remember.
+// What a start resolved to: the engine path to open and what to remember.
 struct StartPlan {
     std::wstring path, deviceId, label, formatKey;
     double fps = 0;
@@ -121,8 +169,9 @@ struct StartContext {
 
 // The window's "continue last capture" rules: the remembered device, format,
 // audio and colour, checked against what the machine reports now. Nothing else
-// is picked for the user. Any thread; it talks to the capture driver.
+// is picked for the user. Background thread: it talks to the capture driver.
 std::variant<StartPlan, HttpResponse> resolveStart(const StartContext& c) {
+    testStall();
     StartPlan plan;
     if (!c.replayFile.empty()) {
         if (!c.device.empty() && c.device != kReplayDeviceId && c.device != kReplayDeviceName)
@@ -192,15 +241,45 @@ std::variant<StartPlan, HttpResponse> resolveStart(const StartContext& c) {
     return plan;
 }
 
+// The /devices list. Shared with its refresh thread, which may outlive the host
+// when a driver call does not return.
+struct DeviceCache {
+    std::mutex mutex;
+    std::vector<std::pair<std::wstring, std::wstring>> devices; // id, name
+    bool valid = false, refreshing = false;
+    uint64_t refreshedAt = 0;
+};
+void refreshDevices(std::shared_ptr<DeviceCache> cache, std::wstring replayFile) {
+    testStall();
+    std::vector<std::pair<std::wstring, std::wstring>> devices;
+    if (!replayFile.empty()) {
+        devices.emplace_back(kReplayDeviceId, kReplayDeviceName);
+    } else {
+        ComScope com;
+        for (auto& d : source::CaptureCardSource::deviceDetails()) devices.emplace_back(std::move(d.path), std::move(d.name));
+    }
+    std::lock_guard lock(cache->mutex);
+    cache->devices = std::move(devices);
+    cache->valid = true;
+    cache->refreshing = false;
+    cache->refreshedAt = GetTickCount64();
+}
+
+// Work for the main thread, posted to the hidden window.
+struct Command {
+    std::function<HttpResponse()> run;
+    std::promise<HttpResponse> done;
+};
+
 class Host {
 public:
     Host(HWND window, std::filesystem::path dataDir, std::wstring session)
         : window_(window), dataDir_(std::move(dataDir)), session_(std::move(session)), facade_(engine_, dataDir_),
-          replayFile_(environment(L"VEYRA_TEST_HEADLESS_REPLAY")) {}
+          replayFile_(testReplayFile()) {}
 
     // Main thread, before the control server starts.
     bool initialize(std::string& error) {
-        if (!replayFile_.empty()) log::warn("headless", "test file replay replaces capture devices (VEYRA_TEST_HEADLESS_REPLAY)");
+        if (!replayFile_.empty()) log::warn("headless", "test build: file replay replaces capture devices");
         loadSettings();
         std::wstring sharedError;
         if (!engine_.setSharedOutput(true, session_, sharedError)) {
@@ -210,6 +289,7 @@ public:
         const auto qml = headless::readQmlPreferences(dataDir_ / L"qml-preferences.v1.json");
         log::info("headless", std::format("qml preferences readable={} autoResume={} lastSource={}", qml.readable, qml.autoResume, qml.lastSourceKind));
         publish();
+        startDeviceRefresh();
         if (qml.autoResume && qml.lastSourceKind == "capture") {
             log::info("headless", "automatically resuming the last capture session");
             requestStartInBackground({});
@@ -220,7 +300,7 @@ public:
 
     // Main thread: 10 times a second.
     void tick() {
-        if (phase_ == Phase::Busy && pending_ && !resolving_ && GetTickCount64() >= nextBusyCheck_) {
+        if (phase_ == Phase::Busy && pending_ && GetTickCount64() >= nextBusyCheck_) {
             nextBusyCheck_ = GetTickCount64() + 2000;
             if (!veyraWindowOpen(dataDir_)) {
                 log::info("headless", "the Veyra window closed; starting the waiting capture");
@@ -255,7 +335,8 @@ public:
         publish();
     }
 
-    // Control thread: every request. Engine and settings work runs on the main thread.
+    // Request threads (several at once). Nothing here waits on a driver: settings
+    // work runs on the main thread, driver work on background threads.
     HttpResponse handle(const HttpRequest& r) {
         if (r.method == "GET" && r.path == "/status") {
             std::lock_guard lock(cacheMutex_);
@@ -268,7 +349,11 @@ public:
             body = r.body.empty() ? headless::parseJson("{}") : headless::parseJson(r.body);
             if (!body || !body->isObject()) return failure(400, "invalid_json", "The request body must be a JSON object.");
         }
-        if (r.method == "POST" && r.path == "/start") return start(wide(stringMember(*body, "device")), wide(stringMember(*body, "preset")));
+        if (r.method == "POST" && r.path == "/start") {
+            const auto device = wide(stringMember(*body, "device"));
+            const auto preset = wide(stringMember(*body, "preset"));
+            return onMain([this, device, preset] { return startRequest(device, preset); });
+        }
         if (r.method == "POST" && r.path == "/stop") return onMain([this] { return stop(); });
         if (r.method == "POST" && r.path == "/preset") {
             const auto name = wide(stringMember(*body, "name"));
@@ -276,27 +361,28 @@ public:
             return onMain([this, name] { return applyPresetRequest(name); });
         }
         if (r.method == "POST" && r.path == "/quit") {
+            armExitDeadline("/quit");
             PostMessageW(window_, kQuitMessage, 0, 0);
             return {200, R"({"ok":true})"};
         }
         return failure(404, "not_found", "Unknown request.");
     }
 
-    // Main thread: a queued command from handle().
+    // Main thread: a queued command.
     void runCommand(LPARAM data) {
         std::unique_ptr<std::shared_ptr<Command>> holder(reinterpret_cast<std::shared_ptr<Command>*>(data));
         auto& command = **holder;
         command.done.set_value(quitting_ ? failure(503, "quitting", "Veyra is closing.") : command.run());
     }
 
-    // Main thread: stops within kShutdownBudget. True when the engine is idle, so
-    // ordinary destruction is quick.
+    // Main thread: stops the engine against the exit deadline. True when the engine
+    // is idle, so ordinary destruction is quick.
     bool shutdown() {
         quitting_ = true;
         KillTimer(window_, kTickTimer);
         engine_.stop();
-        const auto deadline = std::chrono::steady_clock::now() + kShutdownBudget;
-        while (!engine_.idle() && std::chrono::steady_clock::now() < deadline) {
+        const auto deadline = Clock::now() + exitTimeLeft(500);
+        while (!engine_.idle() && Clock::now() < deadline) {
             MSG msg;
             while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
                 if (msg.message == kCommandMessage) runCommand(msg.lParam);
@@ -311,49 +397,49 @@ public:
         return idle;
     }
 
-    bool quitting() const { return quitting_; }
-
 private:
     enum class Phase { Idle, Starting, Running, Stopping, Busy, Failed };
-    struct Command {
-        std::function<HttpResponse()> run;
-        std::promise<HttpResponse> done;
-    };
     struct PendingStart {
         std::wstring device;
     };
 
+    // Request thread: runs `run` on the main thread and waits for it. Main-thread
+    // commands only touch files and the engine's queues, never a driver.
     HttpResponse onMain(std::function<HttpResponse()> run) {
         if (quitting_) return failure(503, "quitting", "Veyra is closing.");
         auto command = std::make_shared<Command>();
         command->run = std::move(run);
         auto done = command->done.get_future();
-        auto* message = new std::shared_ptr<Command>(command);
-        if (!PostMessageW(window_, kCommandMessage, 0, reinterpret_cast<LPARAM>(message))) {
-            delete message;
-            return failure(503, "unavailable", "Veyra is not ready.");
-        }
-        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+        if (!post(command)) return failure(503, "unavailable", "Veyra is not ready.");
+        const auto deadline = Clock::now() + std::chrono::seconds(10);
         while (done.wait_for(std::chrono::milliseconds(50)) != std::future_status::ready) {
-            if (quitting_ || std::chrono::steady_clock::now() > deadline) return failure(503, "busy", "Veyra did not answer in time.");
+            if (quitting_ || Clock::now() > deadline) return failure(503, "busy", "Veyra did not answer in time.");
         }
         return done.get();
     }
+    static bool post(HWND window, const std::shared_ptr<Command>& command) {
+        auto* message = new std::shared_ptr<Command>(command);
+        if (PostMessageW(window, kCommandMessage, 0, reinterpret_cast<LPARAM>(message))) return true;
+        delete message;
+        return false;
+    }
+    bool post(const std::shared_ptr<Command>& command) const { return post(window_, command); }
 
     // Main thread: reads the files the window writes. The chain session holds the
     // window's current effects; the default preset applies over it at start-up,
-    // as in the window.
+    // as in the window. While the window is open nothing is written.
     void loadSettings() {
-        if (!facade_.importLegacyStores()) log::warn("headless", "preset library not loaded: " + utf8(facade_.error()));
-        if (!facade_.loadPreferences()) log::warn("headless", "ui session not loaded: " + utf8(facade_.error()));
-        capturePrefs_ = ui::CapturePreferenceStore(dataDir_).load();
+        const bool windowOpen = veyraWindowOpen(dataDir_);
+        // The window's own start-up migration of older preset stores; never while it runs.
+        if (!windowOpen && !facade_.importLegacyStores()) log::warn("headless", "preset library not loaded: " + utf8(facade_.error()));
+        loadUiSession();
+        loadCapturePreferences();
         engine::EnhancementSettings base{};
         session_store_ = engine::ChainSession::initial(base);
         const bool exists = std::filesystem::exists(dataDir_ / L"chain-session.v1");
         auto restored = session_store_;
         sessionWritable_ = true;
         if (exists && !facade_.loadChainSession(restored)) {
-            // Never overwrite a session the window wrote but this build cannot read.
             sessionWritable_ = false;
             log::warn("headless", "chain session not readable; defaults used and it is not saved: " + utf8(facade_.error()));
         } else {
@@ -372,12 +458,25 @@ private:
         const auto library = loadPresets();
         const auto& entries = library.entries();
         if (const auto def = library.defaultIndex(); def && *def < entries.size() && entries[*def].kind == engine::ChainMode::List) {
-            const auto applied = applyPreset(entries[*def]);
+            const auto applied = applyPreset(entries[*def], !windowOpen);
             if (applied.status != 200) log::warn("headless", "default preset not applied: " + applied.body);
         }
         if (currentPreset_.empty()) currentPreset_ = matchingPreset(entries);
-        log::info("headless", std::format("settings loaded presets={} preset={} device={}", entries.size(), utf8(currentPreset_),
-                                          capturePrefs_.videoPath.empty() ? "none" : "remembered"));
+        log::info("headless", std::format("settings loaded presets={} preset={} device={} windowOpen={}", entries.size(), utf8(currentPreset_),
+                                          capturePrefs_.videoPath.empty() ? "none" : "remembered", windowOpen));
+    }
+
+    // ui-session.v1: saved only when it was read (or is absent).
+    void loadUiSession() {
+        uiSessionWritable_ = facade_.loadPreferences();
+        if (!uiSessionWritable_) log::warn("headless", "ui session not readable; it is not saved: " + utf8(facade_.error()));
+    }
+    // capture-preferences.v1: a file that exists but does not parse is never replaced.
+    void loadCapturePreferences() {
+        const auto path = dataDir_ / L"capture-preferences.v1";
+        capturePrefs_ = ui::CapturePreferenceStore(dataDir_).load();
+        capturePrefsWritable_ = !std::filesystem::exists(path) || !capturePrefs_.videoPath.empty();
+        if (!capturePrefsWritable_) log::warn("headless", "capture preferences not readable; they are not saved");
     }
 
     bool applyEngineSettings(engine::EnhancementSettings settings, const engine::EffectChain& chain) {
@@ -390,10 +489,12 @@ private:
         return true;
     }
 
-    engine::PresetLibrary loadPresets() {
-        ui::PlayerUiFacade fresh(engine_, dataDir_); // picks up the window's edits
-        if (!fresh.importLegacyStores()) log::warn("headless", "preset library not loaded: " + utf8(fresh.error()));
-        return fresh.presets();
+    // Read only: the window owns presets.v1 (and migrates older stores itself).
+    engine::PresetLibrary loadPresets() const {
+        engine::PresetLibrary library(dataDir_ / L"presets.v1");
+        library.setIncludeBuiltins(false); // as the window: 2.0 ships no built-in presets
+        if (!library.load()) log::warn("headless", "preset library not loaded: " + utf8(library.error()));
+        return library;
     }
 
     std::wstring matchingPreset(const std::vector<engine::PresetEntry>& entries) const {
@@ -409,7 +510,7 @@ private:
         return {};
     }
 
-    HttpResponse presetList() {
+    HttpResponse presetList() const {
         const auto library = loadPresets();
         std::string out = "{\"presets\":[";
         bool first = true;
@@ -422,7 +523,7 @@ private:
 
     // Main thread. List presets apply over the list configuration, as the window
     // applies them in list mode; the result is saved as the window's session.
-    HttpResponse applyPreset(const engine::PresetEntry& entry) {
+    HttpResponse applyPreset(const engine::PresetEntry& entry, bool save) {
         if (entry.kind != engine::ChainMode::List)
             return failure(409, "node_preset", "This preset belongs to Veyra's node editor. Apply it in the Veyra window.");
         auto session = session_store_;
@@ -442,7 +543,7 @@ private:
         session_store_ = session;
         currentPreset_ = entry.name;
         bool saved = false;
-        if (sessionWritable_) {
+        if (save && sessionWritable_) {
             saved = facade_.saveChainSession(session);
             if (!saved) log::warn("headless", "chain session not saved: " + utf8(facade_.error()));
         }
@@ -455,65 +556,66 @@ private:
         if (veyraWindowOpen(dataDir_)) return failure(409, "device_busy", kBusyText);
         const auto library = loadPresets();
         for (const auto& e : library.entries())
-            if (e.name == name) return applyPreset(e);
+            if (e.name == name) return applyPreset(e, true);
         return failure(404, "preset_not_found", "There is no preset with that name.");
     }
 
-    // Control thread.
+    // Request thread: the cached list; an old list is refreshed in the background.
+    void startDeviceRefresh() {
+        {
+            std::lock_guard lock(devices_->mutex);
+            if (devices_->refreshing) return;
+            devices_->refreshing = true;
+        }
+        std::thread(refreshDevices, devices_, replayFile_).detach();
+    }
     HttpResponse devices() {
+        bool stale = false, refreshing = false;
+        std::vector<std::pair<std::wstring, std::wstring>> list;
+        {
+            std::lock_guard lock(devices_->mutex);
+            stale = !devices_->valid || GetTickCount64() - devices_->refreshedAt > kDeviceCacheMs;
+            if (stale && !devices_->refreshing) {
+                devices_->refreshing = true;
+                std::thread(refreshDevices, devices_, replayFile_).detach();
+            }
+            refreshing = devices_->refreshing;
+            list = devices_->devices;
+        }
         std::wstring selected;
         {
             std::lock_guard lock(cacheMutex_);
             selected = selectedDevice_;
         }
         std::string out = "{\"devices\":[";
-        if (!replayFile_.empty()) {
-            out += std::format(R"({{"id":{},"name":{},"selected":true}})", jsonQuote(utf8(kReplayDeviceId)), jsonQuote(utf8(kReplayDeviceName)));
-        } else {
-            ComScope com;
-            bool first = true;
-            for (const auto& d : source::CaptureCardSource::deviceDetails()) {
-                out += std::format(R"({}{{"id":{},"name":{},"selected":{}}})", first ? "" : ",", jsonQuote(utf8(d.path)), jsonQuote(utf8(d.name)),
-                                   d.path == selected);
-                first = false;
-            }
+        bool first = true;
+        for (const auto& [id, name] : list) {
+            out += std::format(R"({}{{"id":{},"name":{},"selected":{}}})", first ? "" : ",", jsonQuote(utf8(id)), jsonQuote(utf8(name)), id == selected);
+            first = false;
         }
-        return {200, out + "]}"};
+        return {200, out + std::format(R"(],"stale":{},"refreshing":{}}})", stale, refreshing)};
     }
 
-    // Control thread: /start. The busy check and the settings snapshot run on the
-    // main thread, the driver queries here, the open on the main thread again.
-    HttpResponse start(const std::wstring& device, const std::wstring& preset) {
-        // Shared, not borrowed: onMain can give up waiting while the command still runs.
-        auto context = std::make_shared<StartContext>();
-        auto admitted = onMain([this, context, device, preset] {
-            if (resolving_) return failure(409, "starting", "Veyra is already starting a capture.");
-            reloadForStart();
-            if (!preset.empty()) {
-                const auto library = loadPresets();
-                const engine::PresetEntry* found = nullptr;
-                for (const auto& e : library.entries())
-                    if (e.name == preset) found = &e;
-                if (!found) return failure(404, "preset_not_found", "There is no preset with that name.");
-                if (veyraWindowOpen(dataDir_)) return busy(device);
-                if (auto applied = applyPreset(*found); applied.status != 200) return applied;
-            }
-            if (veyraWindowOpen(dataDir_)) return busy(device);
-            *context = contextFor(device);
-            resolving_ = true;
-            opened_ = 0; // until finishStart opens the new session
-            phase_ = Phase::Starting;
-            message_.clear();
-            publish();
-            return HttpResponse{202, {}};
-        });
-        if (admitted.status != 202) return admitted;
-        auto resolved = resolveStart(*context);
-        return onMain([this, resolved = std::move(resolved)]() mutable { return finishStart(std::move(resolved)); });
+    // Main thread: /start. The busy check and the preset are immediate; the device
+    // is prepared in the background and the answer is 202 with state "starting".
+    HttpResponse startRequest(const std::wstring& device, const std::wstring& preset) {
+        if (veyraWindowOpen(dataDir_)) return busy(device);
+        reloadForStart();
+        if (!preset.empty()) {
+            const auto library = loadPresets();
+            const engine::PresetEntry* found = nullptr;
+            for (const auto& e : library.entries())
+                if (e.name == preset) found = &e;
+            if (!found) return failure(404, "preset_not_found", "There is no preset with that name.");
+            if (auto applied = applyPreset(*found, true); applied.status != 200) return applied;
+        }
+        requestStartInBackground(device);
+        return {phase_ == Phase::Busy ? 200 : 202, statusBody()};
     }
 
     // Main thread.
     HttpResponse busy(const std::wstring& device) {
+        ++startGeneration_; // a start still being prepared must not open the device
         phase_ = Phase::Busy;
         pending_ = PendingStart{device};
         nextBusyCheck_ = GetTickCount64() + 2000;
@@ -524,17 +626,45 @@ private:
     }
 
     void reloadForStart() {
-        capturePrefs_ = ui::CapturePreferenceStore(dataDir_).load();
-        facade_.loadPreferences();
+        loadCapturePreferences();
+        loadUiSession();
     }
 
     StartContext contextFor(const std::wstring& device) const {
         return {device, capturePrefs_, facade_.lastCaptureSession(), replayFile_};
     }
 
-    // Main thread: after resolveStart on another thread.
-    HttpResponse finishStart(std::variant<StartPlan, HttpResponse> resolved) {
-        resolving_ = false;
+    // Main thread: every start (a request, autoResume, the end of a busy wait).
+    // The device is prepared on a background thread; only the newest start, not
+    // stopped since, may open it.
+    void requestStartInBackground(std::wstring device) {
+        if (veyraWindowOpen(dataDir_)) {
+            busy(device);
+            return;
+        }
+        const uint64_t generation = ++startGeneration_;
+        opened_ = 0;
+        phase_ = Phase::Starting;
+        message_.clear();
+        pending_.reset();
+        publish();
+        const HWND window = window_;
+        std::thread([this, window, generation, context = contextFor(device)] {
+            auto resolved = resolveStart(context);
+            auto command = std::make_shared<Command>();
+            // Runs on the main thread, and only while the host exists (the queue is
+            // pumped only by it).
+            command->run = [this, generation, resolved = std::move(resolved)]() mutable { return finishStart(generation, std::move(resolved)); };
+            post(window, command);
+        }).detach();
+    }
+
+    // Main thread: after resolveStart.
+    HttpResponse finishStart(uint64_t generation, std::variant<StartPlan, HttpResponse> resolved) {
+        if (generation != startGeneration_) {
+            log::info("headless", "a start that was stopped or replaced is dropped");
+            return failure(409, "superseded", "This start was stopped.");
+        }
         if (auto* error = std::get_if<HttpResponse>(&resolved)) {
             const auto parsed = headless::parseJson(error->body);
             fail(parsed ? stringMember(*parsed, "message") : std::string("the capture could not start"));
@@ -544,20 +674,23 @@ private:
         auto& plan = std::get<StartPlan>(resolved);
         if (veyraWindowOpen(dataDir_)) return busy(plan.replay ? std::wstring{} : plan.deviceId);
         auto options = options_;
+#ifdef VEYRA_HEADLESS_TEST_SWITCHES
         options.captureReplayForTest = plan.replay;
         if (plan.replay) options.softwareDecode = true;
+#endif
         engine_.previewView({});
         engine_.open(window_, plan.path, options);
         opened_ = engine_.snapshot().sessionId;
         phase_ = Phase::Starting;
         device_ = plan.label;
         message_.clear();
-        pending_.reset();
         if (!plan.replay) {
-            if (!ui::CapturePreferenceStore(dataDir_).save(plan.prefs)) log::warn("headless", "capture settings not saved");
+            if (!capturePrefsWritable_) log::warn("headless", "capture settings not saved (file not readable)");
+            else if (!ui::CapturePreferenceStore(dataDir_).save(plan.prefs)) log::warn("headless", "capture settings not saved");
             else capturePrefs_ = plan.prefs;
-            facade_.noteCaptureSession({plan.deviceId, plan.formatKey, currentPreset_, plan.fps, true});
         }
+        if (uiSessionWritable_) facade_.noteCaptureSession({plan.deviceId, plan.formatKey, currentPreset_, plan.fps, true});
+        else log::warn("headless", "last capture session not saved (ui session not readable)");
         {
             std::lock_guard lock(cacheMutex_);
             selectedDevice_ = plan.deviceId;
@@ -567,32 +700,10 @@ private:
         return {200, statusBody()};
     }
 
-    // Main thread: autoResume and the wait for the Veyra window to close.
-    void requestStartInBackground(std::wstring device) {
-        if (resolving_) return;
-        if (veyraWindowOpen(dataDir_)) {
-            busy(device);
-            return;
-        }
-        resolving_ = true;
-        opened_ = 0;
-        phase_ = Phase::Starting;
-        message_.clear();
-        publish();
-        const HWND window = window_;
-        auto context = contextFor(device);
-        std::thread([window, context = std::move(context), this] {
-            auto resolved = resolveStart(context);
-            auto command = std::make_shared<Command>();
-            command->run = [this, resolved = std::move(resolved)]() mutable { return finishStart(std::move(resolved)); };
-            auto* message = new std::shared_ptr<Command>(command);
-            if (!PostMessageW(window, kCommandMessage, 0, reinterpret_cast<LPARAM>(message))) delete message;
-        }).detach();
-    }
-
     HttpResponse stop() {
+        ++startGeneration_; // a start still being prepared is dropped when it finishes
         pending_.reset();
-        if (phase_ == Phase::Busy || phase_ == Phase::Failed || phase_ == Phase::Idle) {
+        if (phase_ == Phase::Busy || phase_ == Phase::Failed || phase_ == Phase::Idle || (phase_ == Phase::Starting && !opened_)) {
             phase_ = Phase::Idle;
             message_.clear();
             publish();
@@ -666,13 +777,13 @@ private:
     std::wstring replayFile_;
     // Main thread only.
     engine::ChainSession session_store_;
-    bool sessionWritable_ = true;
+    bool sessionWritable_ = true, uiSessionWritable_ = true, capturePrefsWritable_ = true;
     ui::CapturePreferences capturePrefs_;
     engine::PlayerOptions options_;
     Phase phase_ = Phase::Idle;
     std::optional<PendingStart> pending_;
     uint64_t nextBusyCheck_ = 0;
-    bool resolving_ = false;
+    uint64_t startGeneration_ = 0;
     uint64_t opened_ = 0;
     std::wstring device_, currentPreset_;
     std::string message_, statusText_, headerText_;
@@ -680,7 +791,8 @@ private:
     double fps_ = 0;
     uint32_t width_ = 0, height_ = 0;
     std::atomic<bool> quitting_{false};
-    // Shared with the control thread.
+    // Shared with the request threads.
+    std::shared_ptr<DeviceCache> devices_ = std::make_shared<DeviceCache>();
     std::mutex cacheMutex_;
     std::string statusJson_ = R"({"state":"idle"})";
     std::wstring selectedDevice_;
@@ -691,10 +803,29 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM w, LPARAM l) {
     if (host) {
         if (message == kCommandMessage) { host->runCommand(l); return 0; }
         if (message == WM_TIMER && w == kTickTimer) { host->tick(); return 0; }
-        if (message == kQuitMessage) { PostQuitMessage(0); return 0; }
     }
-    if (message == WM_CLOSE) { PostQuitMessage(0); return 0; }
+    if (message == kQuitMessage || message == WM_CLOSE) { PostQuitMessage(0); return 0; }
+    if (message == kCommandMessage) {
+        // No host (start-up failure or shutdown): drop the command.
+        delete reinterpret_cast<std::shared_ptr<Command>*>(l);
+        return 0;
+    }
     return DefWindowProcW(window, message, w, l);
+}
+
+// Ends a standard stream for good. When the CRT stream wraps the handle, freopen
+// closes it through the CRT (no second close later); otherwise the handle is
+// closed directly.
+void closeStandard(DWORD which, FILE* stream, const char* mode) {
+    const HANDLE handle = GetStdHandle(which);
+    const int fd = _fileno(stream);
+    if (fd >= 0 && handle && handle != INVALID_HANDLE_VALUE && _get_osfhandle(fd) == reinterpret_cast<intptr_t>(handle)) {
+        FILE* reopened = nullptr;
+        freopen_s(&reopened, "NUL", mode, stream);
+        return;
+    }
+    if (handle && handle != INVALID_HANDLE_VALUE) CloseHandle(handle);
+    SetStdHandle(which, nullptr);
 }
 
 void writeReadyLine(const std::string& line) {
@@ -704,23 +835,16 @@ void writeReadyLine(const std::string& line) {
         const auto text = line + "\n";
         WriteFile(out, text.data(), DWORD(text.size()), &written, nullptr);
         FlushFileBuffers(out);
-        CloseHandle(out); // stdout closes after the ready line
-        SetStdHandle(STD_OUTPUT_HANDLE, nullptr);
     }
+    closeStandard(STD_OUTPUT_HANDLE, stdout, "w"); // stdout closes after the ready line
 }
 
-// Follows the app: when its process ends, Veyra stops and exits.
-void watchParent(DWORD pid, HWND window) {
-    const HANDLE parent = OpenProcess(SYNCHRONIZE, FALSE, pid);
-    if (!parent) {
-        log::warn("headless", std::format("parent process {} not found; exiting", pid));
-        PostMessageW(window, kQuitMessage, 0, 0);
-        return;
-    }
+// Follows the app: when its process ends, Veyra stops and the process ends within 2 s.
+void watchParent(HANDLE parent, HWND window) {
     std::thread([parent, window] {
         WaitForSingleObject(parent, INFINITE);
         CloseHandle(parent);
-        log::info("headless", "parent process ended; exiting");
+        armExitDeadline("parent process ended");
         PostMessageW(window, kQuitMessage, 0, 0);
     }).detach();
 }
@@ -739,16 +863,23 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
         writeReadyLine(R"({"ready":false,"error":)" + jsonQuote(error) + "}");
         return 2;
     }
+    // The parent's handle first: its process id cannot be reused while it is open.
+    HANDLE parent = nullptr;
+    if (arguments.parentPid) {
+        parent = OpenProcess(SYNCHRONIZE, FALSE, arguments.parentPid);
+        if (!parent) {
+            writeReadyLine(R"({"ready":false,"error":"parent process not found"})");
+            return 2;
+        }
+    }
     // The token never appears on the command line, in a log or in a response.
     auto token = headless::readTokenLine(GetStdHandle(STD_INPUT_HANDLE));
-    if (const HANDLE in = GetStdHandle(STD_INPUT_HANDLE); in && in != INVALID_HANDLE_VALUE) {
-        CloseHandle(in);
-        SetStdHandle(STD_INPUT_HANDLE, nullptr);
-    }
+    closeStandard(STD_INPUT_HANDLE, stdin, "r");
     if (!token) {
         writeReadyLine(R"({"ready":false,"error":"no valid token on stdin"})");
         return 2;
     }
+    applyTestAdapterSwitch();
     const auto dataDir = arguments.dataDir.empty() ? runtime::userDataDirectory() / L"user-data-2.0.0" : arguments.dataDir;
     std::error_code ec;
     std::filesystem::create_directories(dataDir, ec);
@@ -773,8 +904,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
         Logger::instance().closeFile();
         return 3;
     }
+    if (parent) watchParent(parent, window);
     int exitCode = 0;
-    bool idle = true;
     {
         auto host = std::make_unique<Host>(window, dataDir, arguments.session);
         SetWindowLongPtrW(window, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(host.get()));
@@ -789,7 +920,6 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
             exitCode = 3;
         } else {
             log::info("headless", std::format("control listening on 127.0.0.1:{}", server.port()));
-            if (arguments.parentPid) watchParent(arguments.parentPid, window);
             writeReadyLine(std::format(R"({{"ready":true,"port":{}}})", server.port()));
             MSG msg;
             while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
@@ -798,17 +928,18 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
             }
         }
         if (token) SecureZeroMemory(token->data(), token->size());
-        idle = host->shutdown();
-        server.stop();
-        SetWindowLongPtrW(window, GWLP_USERDATA, 0);
-        log::info("headless", std::format("exit code={}", exitCode));
+        // One deadline for everything below (the parent or /quit may have armed it already).
+        armExitDeadline("shutdown");
+        const bool idle = host->shutdown();
+        const bool serverStopped = server.stop(exitTimeLeft(150));
+        log::info("headless", std::format("exit code={} engineIdle={} serverStopped={}", exitCode, idle, serverStopped));
         Logger::instance().flush();
-        if (!idle) {
-            // The engine thread is still inside a driver call: end now rather than
+        if (!idle || !serverStopped) {
+            // A driver call or a request thread is still running: end now rather than
             // wait on it (the app expects the exit within 2 s).
-            Logger::instance().closeFile();
             TerminateProcess(GetCurrentProcess(), UINT(exitCode));
         }
+        SetWindowLongPtrW(window, GWLP_USERDATA, 0);
     }
     DestroyWindow(window);
     Logger::instance().closeFile();

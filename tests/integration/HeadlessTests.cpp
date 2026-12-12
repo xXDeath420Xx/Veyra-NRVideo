@@ -57,7 +57,7 @@ std::string randomHex(size_t digits) {
 // A moving gradient, so consecutive frames always differ.
 bool writePattern(const fs::path& file, unsigned width, unsigned height, unsigned frames) {
     std::ofstream out(file, std::ios::binary);
-    out << "YUV4MPEG2 W" << width << " H" << height << " F30:1 Ip A1:1 C420jpeg\n";
+    out << "YUV4MPEG2 W" << width << " H" << height << " F30:1 Ip A1:1 C420\n";
     std::vector<char> y(size_t(width) * height), uv(size_t(width / 2) * (height / 2));
     for (unsigned f = 0; f < frames; ++f) {
         for (unsigned row = 0; row < height; ++row)

@@ -9,27 +9,35 @@
 // Producer (Veyra) publishes a frame in this order, each store a full barrier:
 //   shared fence signalled to n (from the CPU, after the copy into the slot
 //   finished on the GPU), fenceValue[slot]=n, latestSlot=slot, frameCounter=n.
-// n only grows, also across re-created objects. The producer never writes into
-// latestSlot, readerSlot or a slot it is still writing.
+// n only grows, also across re-created objects and across a producer taking
+// over the header of one that stopped or died (it starts at frameCounter+1:
+// the dead producer may have signalled one value it never published). The
+// producer never writes into latestSlot, readerSlot or a slot it is writing.
 //
-// Consumer protocol:
-//   1. sharedFrameAcquire (below): read frameCounter, then latestSlot
-//      (kSharedFrameNoSlot: no frame); store readerSlot=latestSlot; read
-//      frameCounter again, and start again if it changed. The slot is then the
-//      consumer's until it stores another readerSlot.
-//   2. Open (or keep) the objects: the fence first, then all three textures,
-//      all at once. If the opened fence's completed value is below
-//      fenceValue[slot], the objects are stale (the producer re-created them on
-//      a new device or at a new size and the names now point at the new ones):
-//      release everything and open again. Never queue a GPU wait for a value the
-//      CPU check has not seen reached - a stale fence never reaches it.
-//   3. Wait on the fence for fenceValue[slot] (already reached), copy the slot,
+// Consumer protocol, in this order for every frame:
+//   1. Objects first. If none are open, open them: the fence first, then all
+//      three textures. Open objects are kept; step 3 confirms them.
+//   2. Then the slot: sharedFrameAcquire (below) reads frameCounter, then
+//      latestSlot (kSharedFrameNoSlot: nothing to show), stores
+//      readerSlot=latestSlot, and starts again if frameCounter moved. The slot
+//      is the consumer's until it stores another readerSlot.
+//   3. Then the CPU check: the open fence's GetCompletedValue() must be at
+//      least fenceValue[slot]. If it is not, the objects are stale (re-created
+//      on a new device or at a new size, or a new producer took over, and the
+//      names now point at the new ones): release everything and start at 1.
+//      Never queue a GPU wait for a value the CPU check has not seen reached -
+//      a stale fence never reaches it.
+//   4. Wait on the fence for fenceValue[slot] (already reached), copy the slot,
 //      and keep readerSlot until that copy has finished on the consumer's GPU.
+// Objects opened before the slot was taken can only be older than the slot's
+// frame, never newer, so step 3 catches every mismatch; opening after taking
+// the slot could pair an old slot index with newer, not yet written textures.
 // latestSlot is kSharedFrameNoSlot while there is nothing to show (before the
 // first frame, between sessions, after the producer stopped). width/height/
 // dxgiFormat/adapterLuid describe the current objects and are written before
-// their first frame is published. producerAlive is 0 after a clean stop; a pid
-// that no longer runs means the producer died.
+// their first frame is published. Every published texel has alpha 1.
+// producerAlive is 0 after a clean stop; a pid that no longer runs means the
+// producer died.
 //
 // D3D11 cannot open a fence by name: the consumer gets the NT handle with
 // ID3D12Device::OpenSharedHandleByName (any D3D12 device) and passes it to
@@ -83,7 +91,7 @@ inline uint64_t sharedLoad(const volatile uint64_t& v){return uint64_t(ReadAcqui
 inline void sharedStore(volatile uint32_t& v,uint32_t x){InterlockedExchange(reinterpret_cast<volatile LONG*>(&v),LONG(x));}
 inline void sharedStore(volatile uint64_t& v,uint64_t x){InterlockedExchange64(reinterpret_cast<volatile LONG64*>(&v),LONG64(x));}
 
-// Consumer step 1. true: `slot` is held (readerSlot) and its picture is
+// Consumer step 2. true: `slot` is held (readerSlot) and its picture is
 // complete once the shared fence reaches `value`.
 inline bool sharedFrameAcquire(volatile SharedFrameHeader& h,uint32_t& slot,uint64_t& value){
     for(int attempt=0;attempt<8;++attempt){

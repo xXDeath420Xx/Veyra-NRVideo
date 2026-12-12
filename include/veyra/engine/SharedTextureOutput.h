@@ -4,21 +4,23 @@
 // textures, a named shared fence and a named shared-memory header
 // (SharedFrameHeader.h has the names, the layout and the consumer protocol).
 //
-// record() copies the frame into a slot that is neither the latest nor the one
-// the consumer reads. Frames that are not R8G8B8A8 (an HDR fallback; headless
-// Veyra forces SDR) go through a small compute pass to SDR R8G8B8A8: scRGB/PQ
-// is scaled to the fixed 203-nit reference white and clamped, with no
-// tone-mapping curve. A worker thread waits for the frame's own fence, then
-// signals the shared fence from the CPU and publishes the slot. record() never
-// waits for the GPU or the consumer: with no free slot the frame is dropped.
+// record() writes the frame into a slot that is neither the latest nor the one
+// the consumer reads, through a small compute pass that sets alpha to 1 (the
+// graph's alpha is not always opaque) and converts frames that are not
+// R8G8B8A8 (an HDR fallback; headless Veyra forces SDR): scRGB/PQ is scaled to
+// the fixed 203-nit reference white and clamped, with no tone-mapping curve. A
+// worker thread waits for the frame's own fence, then signals the shared fence
+// from the CPU and publishes the slot. record() never waits for the GPU or the
+// consumer: with no free slot the frame is dropped.
 //
 // The textures are D3D12_HEAP_FLAG_SHARED committed resources, like
-// Rdna3NrBackend's shared images, with D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET:
-// without it ID3D11Device1::OpenSharedResource1/ByName fails with E_INVALIDARG
-// (seen on WARP and an RTX 5080). They do not use ALLOW_SIMULTANEOUS_ACCESS:
-// the producer writes a slot only while no reader may hold it and publishes it
-// after the write finished, so access is never simultaneous, and opening works
-// without it.
+// Rdna3NrBackend's shared images, with D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET
+// (without it ID3D11Device1::OpenSharedResource1/ByName fails with E_INVALIDARG,
+// seen on WARP and an RTX 5080) and nothing else: D3D11 refuses one that is
+// also a UAV, so the pass writes a private texture that is copied into the
+// slot. They do not use ALLOW_SIMULTANEOUS_ACCESS: the producer writes a slot
+// only while no reader may hold it and publishes it after the write finished,
+// so access is never simultaneous, and opening works without it.
 //
 // record/submitted/discarded/sessionEnded: engine thread. start/stop/setStatus/
 // status: any thread.

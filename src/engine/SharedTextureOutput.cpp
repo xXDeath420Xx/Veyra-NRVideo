@@ -27,8 +27,17 @@ std::wstring textureName(const std::wstring& s,unsigned i){return std::format(L"
 std::wstring fenceName(const std::wstring& s){return L"Local\\CertiFriedVeyraFence-"+s;}
 std::string narrow(const std::wstring& w){std::string out;for(wchar_t c:w)out+=c<128?char(c):'?';return out;}
 
-bool rgba8(DXGI_FORMAT f){
-    return f==DXGI_FORMAT_R8G8B8A8_UNORM||f==DXGI_FORMAT_R8G8B8A8_UNORM_SRGB||f==DXGI_FORMAT_R8G8B8A8_TYPELESS;
+// The view the pass reads the frame through: typeless as its plain format;
+// sRGB views decode, so the pass encodes again (`srgb`).
+DXGI_FORMAT viewFormat(DXGI_FORMAT f,bool& srgb){
+    srgb=f==DXGI_FORMAT_R8G8B8A8_UNORM_SRGB||f==DXGI_FORMAT_B8G8R8A8_UNORM_SRGB||f==DXGI_FORMAT_B8G8R8X8_UNORM_SRGB;
+    switch(f){
+    case DXGI_FORMAT_R8G8B8A8_TYPELESS:return DXGI_FORMAT_R8G8B8A8_UNORM;
+    case DXGI_FORMAT_B8G8R8A8_TYPELESS:return DXGI_FORMAT_B8G8R8A8_UNORM;
+    case DXGI_FORMAT_R10G10B10A2_TYPELESS:return DXGI_FORMAT_R10G10B10A2_UNORM;
+    case DXGI_FORMAT_R16G16B16A16_TYPELESS:return DXGI_FORMAT_R16G16B16A16_FLOAT;
+    default:return f;
+    }
 }
 bool processAlive(uint32_t pid){
     if(pid==GetCurrentProcessId())return true;
@@ -54,11 +63,16 @@ struct Objects {
     ComPtr<ID3D12Fence> fence;
     HANDLE fenceHandle=nullptr;
     std::array<bool,kSlots> busy{};  // recorded and not yet published or discarded (State::mutex)
-    // HDR / non-RGBA8 fallback, created with the first such frame.
-    pipeline::ComputePass convert;
+    // The publish pass writes `converted` (a UAV; D3D11 cannot open a shared
+    // texture that is both a render target and a UAV), copied into the slot.
+    // Descriptors: SRV of the frame at index `slot`, UAV of `converted` at
+    // kSlots. A slot is busy until its frame is published (its GPU work
+    // finished), so a frame's SRV is never rewritten while a frame in flight
+    // still reads it. `converted` is shared by frames in flight: they run in
+    // order on the one present queue, with barriers around each use.
+    pipeline::ComputePass pass;
     pipeline::DescriptorStager staging;
     ComPtr<ID3D12Resource> converted;
-    bool convertTried=false;
     ~Objects(){
         for(HANDLE h:textureHandles)if(h)CloseHandle(h);
         if(fenceHandle)CloseHandle(fenceHandle);
@@ -68,12 +82,19 @@ struct Objects {
     // previous objects for a GPU copy, or another program took it).
     bool create(ID3D12Device* d,unsigned w,unsigned h,const std::wstring& session,std::wstring& error,bool& named){
         device=d;width=w;height=h;named=false;
+        std::vector<uint8_t> shader;
+        converted=pipeline::makeTexture(d,w,h,DXGI_FORMAT_R8G8B8A8_UNORM,true);
+        if(!converted||!pass.loadShader("SharedOutputRgba8.dxil",shader)||!pass.create(d,shader,kSlots+1,1,1)||!staging.initialize(d,4)){
+            error=L"shared output publish pass (SharedOutputRgba8.dxil) could not be created";return false;
+        }
+        pipeline::makeUav(d,converted.Get(),DXGI_FORMAT_R8G8B8A8_UNORM,pipeline::cpuHandleOf(pass,kSlots));
         for(unsigned i=0;i<kSlots;++i){
             D3D12_HEAP_PROPERTIES hp{};hp.Type=D3D12_HEAP_TYPE_DEFAULT;
             D3D12_RESOURCE_DESC rd{};rd.Dimension=D3D12_RESOURCE_DIMENSION_TEXTURE2D;rd.Width=w;rd.Height=h;
             rd.DepthOrArraySize=1;rd.MipLevels=1;rd.Format=DXGI_FORMAT_R8G8B8A8_UNORM;rd.SampleDesc.Count=1;
             // D3D11 refuses (E_INVALIDARG) to open a D3D12 texture that cannot be a
-            // render target; simultaneous access is not needed (SharedTextureOutput.h).
+            // render target, and one that is also a UAV. Simultaneous access is not
+            // needed (SharedTextureOutput.h).
             rd.Flags=D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
             HRESULT hr=d->CreateCommittedResource(&hp,D3D12_HEAP_FLAG_SHARED,&rd,D3D12_RESOURCE_STATE_COMMON,nullptr,IID_PPV_ARGS(&textures[i]));
             if(FAILED(hr)){error=std::format(L"shared texture {} {}x{} allocation failed hr=0x{:08X}",i,w,h,unsigned(hr));return false;}
@@ -86,40 +107,20 @@ struct Objects {
         if(FAILED(hr)){named=true;error=std::format(L"shared fence name unavailable hr=0x{:08X}",unsigned(hr));return false;}
         return true;
     }
-    bool ensureConvert(){
-        if(convertTried)return converted!=nullptr;
-        convertTried=true;
-        std::vector<uint8_t> shader;
-        auto made=pipeline::makeTexture(device.Get(),width,height,DXGI_FORMAT_R8G8B8A8_UNORM,true);
-        if(!made||!convert.loadShader("SharedOutputRgba8.dxil",shader)||!convert.create(device.Get(),shader,2,1,1)||!staging.initialize(device.Get(),4))return false;
-        pipeline::makeUav(device.Get(),made.Get(),DXGI_FORMAT_R8G8B8A8_UNORM,pipeline::cpuHandleOf(convert,1));
-        converted=std::move(made);
-        return true;
-    }
-    // Inside the present list. frame.texture is COMMON on entry and on exit;
-    // the slot texture is COMMON at rest.
-    bool record(ID3D12GraphicsCommandList* list,const PresentCapture::Frame& frame,unsigned slot){
+    // Inside the present list. Every frame goes through the pass, which writes
+    // alpha 1 (the graph's alpha is not always opaque) and converts non-RGBA8
+    // frames. frame.texture is COMMON on entry and on exit; slots are COMMON at rest.
+    void record(ID3D12GraphicsCommandList* list,const PresentCapture::Frame& frame,unsigned slot){
         ID3D12Resource* target=textures[slot].Get();
-        if(rgba8(frame.format)){
-            barrier(list,frame.texture,D3D12_RESOURCE_STATE_COMMON,D3D12_RESOURCE_STATE_COPY_SOURCE);
-            barrier(list,target,D3D12_RESOURCE_STATE_COMMON,D3D12_RESOURCE_STATE_COPY_DEST);
-            D3D12_TEXTURE_COPY_LOCATION dst{},src{};
-            dst.pResource=target;dst.Type=D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
-            src.pResource=frame.texture;src.Type=D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
-            const D3D12_BOX box{0,0,0,width,height,1};
-            list->CopyTextureRegion(&dst,0,0,0,&src,&box);
-            barrier(list,target,D3D12_RESOURCE_STATE_COPY_DEST,D3D12_RESOURCE_STATE_COMMON);
-            barrier(list,frame.texture,D3D12_RESOURCE_STATE_COPY_SOURCE,D3D12_RESOURCE_STATE_COMMON);
-            return true;
-        }
-        if(!ensureConvert())return false;
-        D3D12_SHADER_RESOURCE_VIEW_DESC srv{};srv.Format=frame.format;srv.ViewDimension=D3D12_SRV_DIMENSION_TEXTURE2D;
+        bool srgb=false;
+        D3D12_SHADER_RESOURCE_VIEW_DESC srv{};srv.Format=viewFormat(frame.format,srgb);srv.ViewDimension=D3D12_SRV_DIMENSION_TEXTURE2D;
         srv.Shader4ComponentMapping=D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;srv.Texture2D.MipLevels=1;
-        staging.stageSrv(frame.texture,&srv,convert.heap.Get(),0);
+        staging.stageSrv(frame.texture,&srv,pass.heap.Get(),slot);
         barrier(list,frame.texture,D3D12_RESOURCE_STATE_COMMON,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
         barrier(list,converted.Get(),D3D12_RESOURCE_STATE_COMMON,D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-        const float constants[8]={std::bit_cast<float>(width),std::bit_cast<float>(height),std::bit_cast<float>(frame.hdrMode),0,0,0,0,0};
-        convert.bind(list,constants,pipeline::gpuHandleOf(convert,0).ptr,pipeline::gpuHandleOf(convert,1).ptr);
+        const float constants[8]={std::bit_cast<float>(width),std::bit_cast<float>(height),std::bit_cast<float>(frame.hdrMode),
+                                  std::bit_cast<float>(unsigned(srgb)),0,0,0,0};
+        pass.bind(list,constants,pipeline::gpuHandleOf(pass,slot).ptr,pipeline::gpuHandleOf(pass,kSlots).ptr);
         list->Dispatch((width+7)/8,(height+7)/8,1);
         barrier(list,converted.Get(),D3D12_RESOURCE_STATE_UNORDERED_ACCESS,D3D12_RESOURCE_STATE_COPY_SOURCE);
         barrier(list,frame.texture,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,D3D12_RESOURCE_STATE_COMMON);
@@ -127,7 +128,6 @@ struct Objects {
         list->CopyResource(target,converted.Get());
         barrier(list,target,D3D12_RESOURCE_STATE_COPY_DEST,D3D12_RESOURCE_STATE_COMMON);
         barrier(list,converted.Get(),D3D12_RESOURCE_STATE_COPY_SOURCE,D3D12_RESOURCE_STATE_COMMON);
-        return true;
     }
 };
 } // namespace
@@ -239,7 +239,7 @@ bool SharedTextureOutput::start(std::wstring_view session,std::wstring& error){
     const bool existed=GetLastError()==ERROR_ALREADY_EXISTS;
     auto* h=static_cast<SharedFrameHeader*>(MapViewOfFile(mapping,FILE_MAP_ALL_ACCESS,0,0,sizeof(SharedFrameHeader)));
     if(!h){error=std::format(L"shared output header mapping failed win32={}",GetLastError());CloseHandle(mapping);return false;}
-    uint64_t counter=0;uint32_t reader=kSharedFrameNoSlot;
+    uint64_t counter=0;uint32_t reader=kSharedFrameNoSlot;bool takeover=false;
     if(existed){
         // A consumer can keep the header of a producer that stopped or died: take
         // it over. A live producer keeps its session.
@@ -248,7 +248,11 @@ bool SharedTextureOutput::start(std::wstring_view session,std::wstring& error){
             error=std::format(L"shared output session is in use by process {}",pid);
             UnmapViewOfFile(h);CloseHandle(mapping);return false;
         }
-        if(h->magic==kSharedFrameMagic){counter=sharedLoad(h->frameCounter);reader=sharedLoad(h->readerSlot);}
+        // A producer that died may have signalled its fence one past the last
+        // frameCounter it published: start one further, so the first new value
+        // is above anything the dead fence reached and a consumer still holding
+        // it sees it as stale.
+        if(h->magic==kSharedFrameMagic){counter=sharedLoad(h->frameCounter);reader=sharedLoad(h->readerSlot);takeover=true;}
     }
     sharedStore(h->magic,0u);
     h->version=kSharedFrameVersion;h->width=h->height=0;h->dxgiFormat=DXGI_FORMAT_R8G8B8A8_UNORM;h->adapterLuid={};
@@ -256,7 +260,7 @@ bool SharedTextureOutput::start(std::wstring_view session,std::wstring& error){
     for(auto& v:h->fenceValue)sharedStore(v,0ull);
     sharedStore(h->frameCounter,counter);
     sharedStore(h->producerAlive,uint32_t(GetCurrentProcessId()));
-    s.session=id;s.mapping=mapping;s.header=h;s.counter=counter;s.error.clear();
+    s.session=id;s.mapping=mapping;s.header=h;s.counter=takeover?counter+1:counter;s.error.clear();
     s.writeStatusLocked();
     sharedStore(h->magic,kSharedFrameMagic);
     log::info("shared-output",std::format("started session {} takeover={}",narrow(id),existed));
@@ -324,7 +328,7 @@ bool SharedTextureOutput::record(ID3D12GraphicsCommandList* list,const Frame& fr
     unsigned slot=kSlots;
     for(unsigned i=0;i<kSlots;++i)if(i!=latest&&i!=reader&&!s.objects->busy[i]){slot=i;break;}
     if(slot==kSlots){++s.dropped;return false;}
-    if(!s.objects->record(list,frame,slot)){s.failLocked(L"shared output conversion pass could not be created");return false;}
+    s.objects->record(list,frame,slot);
     s.objects->busy[slot]=true;s.pending=s.objects;s.pendingSlot=slot;
     return true;
 }

@@ -41,6 +41,15 @@ std::wstring newSession(){
     return std::format(L"{:08X}{:08X}",GetCurrentProcessId()^unsigned(t.LowPart),++n*2654435761u);
 }
 
+// The pid of a process that has exited.
+uint32_t deadPid(){
+    wchar_t cmd[MAX_PATH+32]{};GetSystemDirectoryW(cmd,MAX_PATH);wcscat_s(cmd,L"\\cmd.exe /c exit 0");
+    STARTUPINFOW si{sizeof(si)};PROCESS_INFORMATION pi{};
+    if(!CreateProcessW(nullptr,cmd,nullptr,nullptr,FALSE,CREATE_NO_WINDOW,nullptr,nullptr,&si,&pi))return 0x7FFFFFF0u;
+    WaitForSingleObject(pi.hProcess,10000);CloseHandle(pi.hThread);CloseHandle(pi.hProcess);
+    return pi.dwProcessId;
+}
+
 struct Rgba {uint8_t r,g,b,a;};
 bool sameColor(Rgba x,Rgba y,int tolerance=0){
     return std::abs(x.r-y.r)<=tolerance&&std::abs(x.g-y.g)<=tolerance&&std::abs(x.b-y.b)<=tolerance&&std::abs(x.a-y.a)<=tolerance;
@@ -53,6 +62,10 @@ struct Producer {
     ComPtr<ID3D12CommandAllocator> allocator;
     ComPtr<ID3D12GraphicsCommandList> list;
     ComPtr<ID3D12Fence> fence;
+    ComPtr<ID3D12CommandAllocator> allocator2;
+    ComPtr<ID3D12GraphicsCommandList> list2;
+    ComPtr<ID3D12Fence> gate;  // holds the queue back so recorded frames stay in flight
+    uint64_t gateValue=0;
     HANDLE event=CreateEventW(nullptr,FALSE,FALSE,nullptr);
     uint64_t value=0;
     ~Producer(){idle();CloseHandle(event);}
@@ -62,15 +75,19 @@ struct Producer {
         return SUCCEEDED(device->CreateCommandQueue(&qd,IID_PPV_ARGS(&queue)))&&
                SUCCEEDED(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT,IID_PPV_ARGS(&allocator)))&&
                SUCCEEDED(device->CreateCommandList(0,D3D12_COMMAND_LIST_TYPE_DIRECT,allocator.Get(),nullptr,IID_PPV_ARGS(&list)))&&
-               SUCCEEDED(list->Close())&&SUCCEEDED(device->CreateFence(0,D3D12_FENCE_FLAG_NONE,IID_PPV_ARGS(&fence)));
+               SUCCEEDED(list->Close())&&SUCCEEDED(device->CreateFence(0,D3D12_FENCE_FLAG_NONE,IID_PPV_ARGS(&fence)))&&
+               SUCCEEDED(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT,IID_PPV_ARGS(&allocator2)))&&
+               SUCCEEDED(device->CreateCommandList(0,D3D12_COMMAND_LIST_TYPE_DIRECT,allocator2.Get(),nullptr,IID_PPV_ARGS(&list2)))&&
+               SUCCEEDED(list2->Close())&&SUCCEEDED(device->CreateFence(0,D3D12_FENCE_FLAG_NONE,IID_PPV_ARGS(&gate)));
     }
     void idle(){
         if(!fence||fence->GetCompletedValue()>=value)return;
         fence->SetEventOnCompletion(value,event);WaitForSingleObject(event,10000);
     }
     void begin(){idle();allocator->Reset();list->Reset(allocator.Get(),nullptr);}
-    void execute(){
-        list->Close();ID3D12CommandList* lists[]={list.Get()};
+    void execute(ID3D12GraphicsCommandList* l=nullptr){
+        if(!l)l=list.Get();
+        l->Close();ID3D12CommandList* lists[]={l};
         queue->ExecuteCommandLists(1,lists);queue->Signal(fence.Get(),++value);
     }
     // A solid-colour frame texture, left in COMMON like the graph output.
@@ -106,6 +123,17 @@ struct Producer {
         begin();const bool recorded=capture.record(list.Get(),f);execute();
         if(recorded)capture.submitted(fence.Get(),value);
         return recorded;
+    }
+    // Two presentations recorded and submitted while the GPU has run neither
+    // (the GPU running behind the CPU); then the GPU is let go.
+    std::pair<bool,bool> presentHeld(PresentCapture& capture,const PresentCapture::Frame& a,const PresentCapture::Frame& b){
+        idle();queue->Wait(gate.Get(),gateValue+1);
+        allocator->Reset();list->Reset(allocator.Get(),nullptr);
+        const bool first=capture.record(list.Get(),a);execute(list.Get());if(first)capture.submitted(fence.Get(),value);
+        allocator2->Reset();list2->Reset(allocator2.Get(),nullptr);
+        const bool second=capture.record(list2.Get(),b);execute(list2.Get());if(second)capture.submitted(fence.Get(),value);
+        Sleep(20);gate->Signal(++gateValue);
+        return {first,second};
     }
 };
 
@@ -165,17 +193,32 @@ struct Consumer {
         if(FAILED(hr))release();
         return hr;
     }
-    // The consumer protocol: acquire the latest slot, check the fence on the CPU
-    // (a stale one means re-created objects), wait on it, read the centre texel.
+    // The consumer protocol (SharedFrameHeader.h): open or keep the objects,
+    // then take the latest slot, then check the fence on the CPU; stale objects
+    // are released and opened again.
     bool read(const std::wstring& session,SharedFrameHeader& h,Rgba& out,uint32_t* slotOut=nullptr){
         why.clear();
-        uint32_t slot=0;uint64_t value=0;
-        if(!ve::sharedFrameAcquire(h,slot,value)){why="no slot";return false;}
-        if(slotOut)*slotOut=slot;
-        if(fence&&fence->GetCompletedValue()<value)release();
+        for(int attempt=0;attempt<2;++attempt){
+            if(!fence){const HRESULT hr=openAll(session);if(FAILED(hr)){why=std::format("open hr=0x{:08X}",unsigned(hr));return false;}}
+            uint32_t slot=0;uint64_t value=0;
+            if(!ve::sharedFrameAcquire(h,slot,value)){why="no slot";return false;}
+            if(fence->GetCompletedValue()<value){why=std::format("stale objects (fence {} < {})",fence->GetCompletedValue(),value);release();continue;}
+            if(slotOut)*slotOut=slot;
+            why.clear();
+            return texel(slot,value,out);
+        }
+        return false;
+    }
+    // One given slot (no new frames are coming), with the same CPU check.
+    bool readSlot(const std::wstring& session,SharedFrameHeader& h,uint32_t slot,Rgba& out){
+        why.clear();
         if(!fence){const HRESULT hr=openAll(session);if(FAILED(hr)){why=std::format("open hr=0x{:08X}",unsigned(hr));return false;}}
-        if(fence->GetCompletedValue()<value){why="fence below the published value";return false;}
-        if(FAILED(context->Wait(fence.Get(),value))){why="wait";return false;}
+        const uint64_t value=ve::sharedLoad(h.fenceValue[slot]);
+        if(fence->GetCompletedValue()<value){why="fence below the slot's value";return false;}
+        return texel(slot,value,out);
+    }
+    bool texel(uint32_t slot,uint64_t value,Rgba& out){
+        if(FAILED(context->Wait(fence.Get(),value))){why="wait";return false;}  // already reached: never blocks
         D3D11_TEXTURE2D_DESC d{};textures[slot]->GetDesc(&d);
         D3D11_TEXTURE2D_DESC sd=d;sd.Usage=D3D11_USAGE_STAGING;sd.BindFlags=0;sd.MiscFlags=0;sd.CPUAccessFlags=D3D11_CPU_ACCESS_READ;
         ComPtr<ID3D11Texture2D> staging;if(FAILED(device->CreateTexture2D(&sd,nullptr,&staging))){why="staging";return false;}
@@ -196,7 +239,7 @@ void run(IDXGIAdapter1* adapter){
     if(!consumer.create(adapter)){check(false,"D3D11 consumer device");return;}
     const auto luid=producer.device->GetAdapterLuid();
     constexpr unsigned W=64,H=32;
-    const uint8_t red[4]={200,30,40,255},green[4]={10,220,60,255};
+    const uint8_t red[4]={200,30,40,255},green[4]={10,220,60,90};  // the graph alpha is not always 1
     auto redFrame=producer.frame(DXGI_FORMAT_R8G8B8A8_UNORM,W,H,red,4);
     auto greenFrame=producer.frame(DXGI_FORMAT_R8G8B8A8_UNORM,W,H,green,4);
     check(redFrame&&greenFrame,"test frames uploaded");
@@ -242,6 +285,7 @@ void run(IDXGIAdapter1* adapter){
         check(view.waitPublished(before)&&view.counter()==before+1,"the generated frame is published");
         ok=consumer.read(session,h,px);
         check(ok&&sameColor(px,{10,220,60,255}),std::format("D3D11 reads the generated green frame ({},{},{},{}) {}",px.r,px.g,px.b,px.a,consumer.why));
+        check(ok&&px.a==255,"a translucent graph alpha is published opaque");
         check(h.fenceValue[h.latestSlot]==h.frameCounter,"fenceValue[latestSlot] is the frame counter");
         check(!sink.needsFrame(),"a publishing output does not force presentation");
 
@@ -268,6 +312,22 @@ void run(IDXGIAdapter1* adapter){
         const uint64_t beforePq=view.counter();
         ok=pqFrame&&producer.present(sink,frameOf(pqFrame.Get(),DXGI_FORMAT_R10G10B10A2_UNORM,W,H,2))&&view.waitPublished(beforePq)&&consumer.read(session,h,px);
         check(ok&&px.r>=250&&px.g>=250&&px.b<=40&&px.a==255,std::format("PQ reference white maps to SDR white, PQ black stays dark ({},{},{},{}) {}",px.r,px.g,px.b,px.a,consumer.why));
+        // Two HDR frames recorded before the GPU ran either: each slot gets its own picture.
+        const uint16_t hdrRed[4]={XMConvertFloatToHalf(white),0,0,XMConvertFloatToHalf(1.0f)};
+        const uint16_t hdrBlue[4]={0,0,XMConvertFloatToHalf(white),XMConvertFloatToHalf(1.0f)};
+        auto redHdr=producer.frame(DXGI_FORMAT_R16G16B16A16_FLOAT,W,H,hdrRed,8);
+        auto blueHdr=producer.frame(DXGI_FORMAT_R16G16B16A16_FLOAT,W,H,hdrBlue,8);
+        const uint64_t beforePair=view.counter();
+        const auto [first,second]=producer.presentHeld(sink,frameOf(redHdr.Get(),DXGI_FORMAT_R16G16B16A16_FLOAT,W,H,1),
+                                                       frameOf(blueHdr.Get(),DXGI_FORMAT_R16G16B16A16_FLOAT,W,H,1));
+        check(first&&second,"two frames in flight get two slots");
+        check(view.waitPublished(beforePair+1),"both frames in flight are published");
+        uint32_t slotA=3,slotB=3;
+        for(uint32_t i=0;i<3;++i){if(h.fenceValue[i]==beforePair+1)slotA=i;if(h.fenceValue[i]==beforePair+2)slotB=i;}
+        Rgba pa{},pb{};
+        ok=slotA<3&&slotB<3&&slotA!=slotB&&consumer.readSlot(session,h,slotA,pa)&&consumer.readSlot(session,h,slotB,pb);
+        check(ok&&sameColor(pa,{255,0,0,255},1)&&sameColor(pb,{0,0,255,255},1),
+              std::format("each frame in flight keeps its own picture: slot {} ({},{},{}) slot {} ({},{},{}) {}",slotA,pa.r,pa.g,pa.b,slotB,pb.r,pb.g,pb.b,consumer.why));
         consumer.release();ve::sharedStore(h.readerSlot,ve::kSharedFrameNoSlot);
 
         // The slot choice never equals readerSlot (nor the latest slot).
@@ -372,6 +432,36 @@ void run(IDXGIAdapter1* adapter){
         fh=nullptr;const HRESULT f2=consumer.names->OpenSharedHandleByName(fenceName(s2).c_str(),GENERIC_ALL,&fh);
         if(fh)CloseHandle(fh);
         check(FAILED(f2),"destroying a publishing output removes the fence");
+    }
+
+    {   // A producer died after signalling its fence for a frame it never
+        // published. The next producer takes the header over, and a consumer
+        // still holding the dead fence must see it as stale.
+        const auto s3=newSession();HeaderView v;
+        consumer.release();
+        {
+            SharedTextureOutput dead;std::wstring error;
+            dead.start(s3,error);v.open(s3);
+            producer.present(dead,frameOf(redFrame.Get(),DXGI_FORMAT_R8G8B8A8_UNORM,W,H));
+            Rgba px{};
+            check(v.h&&v.waitPublished(0)&&consumer.read(s3,*v.h,px)&&sameColor(px,{200,30,40,255}),"the consumer reads the first producer");
+            HANDLE fh3=nullptr;ComPtr<ID3D12Fence> f3;
+            if(SUCCEEDED(producer.device->OpenSharedHandleByName(fenceName(s3).c_str(),GENERIC_ALL,&fh3))){producer.device->OpenSharedHandle(fh3,IID_PPV_ARGS(&f3));CloseHandle(fh3);}
+            check(f3&&SUCCEEDED(f3->Signal(v.counter()+1)),"the first producer signals a frame it never publishes");
+        }
+        producer.idle();
+        if(v.h){
+            v.h->producerAlive=deadPid();  // as if it had crashed instead of stopping
+            SharedTextureOutput next;std::wstring error;
+            check(next.start(s3,error),"a new producer takes over a crashed producer's header");
+            const uint64_t c=v.counter();const unsigned opensBefore=consumer.opens;
+            producer.present(next,frameOf(greenFrame.Get(),DXGI_FORMAT_R8G8B8A8_UNORM,W,H));
+            Rgba px{};
+            const bool ok=v.waitPublished(c)&&consumer.read(s3,*v.h,px);
+            check(ok&&sameColor(px,{10,220,60,255})&&consumer.opens==opensBefore+1,
+                  std::format("a consumer holding the dead producer's fence sees it as stale and reads the new frame ({},{},{}) {}",px.r,px.g,px.b,consumer.why));
+            consumer.release();
+        }
     }
 }
 }

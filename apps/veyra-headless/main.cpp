@@ -8,17 +8,10 @@
 // The token is one line on stdin. The ready line {"ready":true,"port":<p>} goes to
 // stdout, which is then closed; logs go to <dataDir>\headless.log (never the token).
 //
-// Routes (HeadlessControl.h has the request rules). No request waits on a
-// capture driver: driver work runs on background threads.
-//   GET  /status   {state, device, preset, fps, width, height, statusText}
-//   GET  /devices  {"devices":[{"id","name","selected"}],"stale":bool,"refreshing":bool}
-//                  (a cached list; a refresh starts in the background when it is old)
-//   GET  /presets  {"presets":[names]}
-//   POST /start    {"device"?: id or name, "preset"?: name} -> 202, state "starting"
-//                  (200 with state "device_busy" while the Veyra window is open)
-//   POST /stop     also cancels a start still being prepared
-//   POST /preset   {"name": name}
-//   POST /quit     the process ends within 2 s
+// The control API (routes, status fields, error codes, the exit deadline, the
+// shared-output names) is specified in docs/HEADLESS.md; the request rules are in
+// HeadlessControl.h. No request waits on a capture driver: start preparation and
+// device listing run on background threads, one of each at a time.
 // Settings changed here go to Veyra's own files (capture-preferences.v1,
 // chain-session.v1, ui-session.v1), so the Veyra window sees them; a file this
 // build could not read is never overwritten. The window's qml-preferences.v1.json
@@ -107,21 +100,29 @@ void applyTestAdapterSwitch() {}
 // Armed once by /quit, the parent's exit or the end of the message loop. Shutdown
 // works against this deadline; at the deadline the process ends whatever is
 // still running (a driver call, a request thread).
-std::atomic<bool> g_exitArmed{false};
+// g_exitByMs is 0 until armed and is set in one atomic step by the first caller,
+// so no reader ever sees an armed deadline without its time.
 std::atomic<int64_t> g_exitByMs{0};
+std::atomic<UINT> g_exitCode{0};
 int64_t nowMs() { return std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now().time_since_epoch()).count(); }
 std::chrono::milliseconds exitTimeLeft(int64_t marginMs) {
-    return std::chrono::milliseconds(std::max<int64_t>(0, g_exitByMs.load() - marginMs - nowMs()));
+    const int64_t by = g_exitByMs.load();
+    if (!by) return kExitBudget - std::chrono::milliseconds(marginMs); // not armed: the whole budget
+    return std::chrono::milliseconds(std::max<int64_t>(0, by - marginMs - nowMs()));
 }
-void armExitDeadline(const char* why) {
-    if (g_exitArmed.exchange(true)) return;
-    g_exitByMs = nowMs() + kExitBudget.count();
-    log::info("headless", std::string("exiting: ") + why);
+// `code`: the process exit code if the deadline ends it (0 for /quit and the
+// parent's exit; the first caller's code wins).
+void armExitDeadline(const char* why, UINT code) {
+    int64_t unarmed = 0;
+    const int64_t by = nowMs() + kExitBudget.count();
+    if (!g_exitByMs.compare_exchange_strong(unarmed, by)) return;
+    g_exitCode = code;
+    log::info("headless", std::format("exiting: {} code={}", why, code));
     std::thread([] {
         Sleep(DWORD(exitTimeLeft(0).count()));
         log::warn("headless", "exit deadline reached; ending the process");
         Logger::instance().flush();
-        TerminateProcess(GetCurrentProcess(), 0);
+        TerminateProcess(GetCurrentProcess(), g_exitCode.load());
     }).detach();
 }
 
@@ -312,18 +313,20 @@ public:
         const auto s = engine_.snapshot();
         if ((phase_ == Phase::Starting || phase_ == Phase::Running) && opened_ && s.sessionId == opened_) {
             if (s.failed) {
-                fail(s.status.empty() ? std::string("the engine stopped") : utf8(s.status));
+                fail("engine_failed", s.status.empty() ? std::string("the engine stopped") : utf8(s.status));
             } else if (s.running && s.frames > 0) {
                 if (phase_ != Phase::Running) log::info("headless", std::format("running source={}x{}", s.sourceWidth, s.sourceHeight));
                 phase_ = Phase::Running;
+                errorCode_.clear();
             } else if (!s.running && engine_.idle()) {
                 if (phase_ == Phase::Running) {
                     phase_ = Phase::Idle;
                     opened_ = 0;
+                    errorCode_ = "capture_ended";
                     message_ = "The capture ended.";
                     log::info("headless", "session ended");
                 } else {
-                    fail(s.status.empty() ? std::string("the source did not start") : utf8(s.status));
+                    fail("source_failed", s.status.empty() ? std::string("the source did not start") : utf8(s.status));
                 }
             }
         } else if (phase_ == Phase::Stopping && engine_.idle()) {
@@ -361,7 +364,7 @@ public:
             return onMain([this, name] { return applyPresetRequest(name); });
         }
         if (r.method == "POST" && r.path == "/quit") {
-            armExitDeadline("/quit");
+            armExitDeadline("/quit", 0);
             PostMessageW(window_, kQuitMessage, 0, 0);
             return {200, R"({"ok":true})"};
         }
@@ -401,6 +404,10 @@ private:
     enum class Phase { Idle, Starting, Running, Stopping, Busy, Failed };
     struct PendingStart {
         std::wstring device;
+    };
+    struct QueuedStart {
+        std::wstring device;
+        uint64_t generation = 0;
     };
 
     // Request thread: runs `run` on the main thread and waits for it. Main-thread
@@ -471,11 +478,12 @@ private:
         uiSessionWritable_ = facade_.loadPreferences();
         if (!uiSessionWritable_) log::warn("headless", "ui session not readable; it is not saved: " + utf8(facade_.error()));
     }
-    // capture-preferences.v1: a file that exists but does not parse is never replaced.
+    // capture-preferences.v1: a file that cannot be read or parsed is never replaced.
     void loadCapturePreferences() {
-        const auto path = dataDir_ / L"capture-preferences.v1";
-        capturePrefs_ = ui::CapturePreferenceStore(dataDir_).load();
-        capturePrefsWritable_ = !std::filesystem::exists(path) || !capturePrefs_.videoPath.empty();
+        // A valid file may hold empty values; only a read or parse failure blocks saving.
+        const auto loaded = ui::CapturePreferenceStore(dataDir_).tryLoad();
+        capturePrefsWritable_ = loaded.has_value();
+        capturePrefs_ = loaded.value_or(ui::CapturePreferences{});
         if (!capturePrefsWritable_) log::warn("headless", "capture preferences not readable; they are not saved");
     }
 
@@ -616,7 +624,9 @@ private:
     // Main thread.
     HttpResponse busy(const std::wstring& device) {
         ++startGeneration_; // a start still being prepared must not open the device
+        queuedStart_.reset();
         phase_ = Phase::Busy;
+        errorCode_ = "device_busy";
         pending_ = PendingStart{device};
         nextBusyCheck_ = GetTickCount64() + 2000;
         message_ = kBusyText;
@@ -646,8 +656,22 @@ private:
         opened_ = 0;
         phase_ = Phase::Starting;
         message_.clear();
+        errorCode_.clear();
         pending_.reset();
         publish();
+        if (resolverBusy_) {
+            // One preparation at a time: this start waits for the one in flight (whose
+            // result is now stale), then runs if nothing replaced or stopped it.
+            queuedStart_ = QueuedStart{std::move(device), generation};
+            log::info("headless", "start queued behind the one being prepared");
+            return;
+        }
+        launchResolver(std::move(device), generation);
+    }
+
+    // Main thread: the single background preparation.
+    void launchResolver(std::wstring device, uint64_t generation) {
+        resolverBusy_ = true;
         const HWND window = window_;
         std::thread([this, window, generation, context = contextFor(device)] {
             auto resolved = resolveStart(context);
@@ -661,13 +685,20 @@ private:
 
     // Main thread: after resolveStart.
     HttpResponse finishStart(uint64_t generation, std::variant<StartPlan, HttpResponse> resolved) {
+        resolverBusy_ = false;
+        if (queuedStart_) {
+            auto queued = std::move(*queuedStart_);
+            queuedStart_.reset();
+            if (queued.generation == startGeneration_) launchResolver(std::move(queued.device), queued.generation);
+        }
         if (generation != startGeneration_) {
             log::info("headless", "a start that was stopped or replaced is dropped");
             return failure(409, "superseded", "This start was stopped.");
         }
         if (auto* error = std::get_if<HttpResponse>(&resolved)) {
             const auto parsed = headless::parseJson(error->body);
-            fail(parsed ? stringMember(*parsed, "message") : std::string("the capture could not start"));
+            const auto code = parsed ? stringMember(*parsed, "error") : std::string{};
+            fail(code.empty() ? "start_failed" : code, parsed ? stringMember(*parsed, "message") : std::string("the capture could not start"));
             publish();
             return *error;
         }
@@ -700,27 +731,29 @@ private:
         return {200, statusBody()};
     }
 
+    // Main thread. Cancels any start being prepared or queued, and stops whatever
+    // the engine runs, whatever the phase says: a restart keeps the old session
+    // rendering until the new one opens.
     HttpResponse stop() {
         ++startGeneration_; // a start still being prepared is dropped when it finishes
         pending_.reset();
-        if (phase_ == Phase::Busy || phase_ == Phase::Failed || phase_ == Phase::Idle || (phase_ == Phase::Starting && !opened_)) {
-            phase_ = Phase::Idle;
-            message_.clear();
-            publish();
-            return {200, statusBody()};
+        queuedStart_.reset();
+        if (!engine_.idle()) {
+            engine_.stop();
+            log::info("headless", "stop requested");
         }
-        engine_.stop();
         opened_ = 0;
         phase_ = engine_.idle() ? Phase::Idle : Phase::Stopping;
         message_.clear();
-        log::info("headless", "stop requested");
+        errorCode_.clear();
         publish();
         return {200, statusBody()};
     }
 
-    void fail(std::string message) {
-        log::warn("headless", "failed: " + message);
+    void fail(std::string code, std::string message) {
+        log::warn("headless", "failed: " + code + ": " + message);
         phase_ = Phase::Failed;
+        errorCode_ = std::move(code);
         message_ = std::move(message);
         opened_ = 0;
     }
@@ -764,9 +797,9 @@ private:
 
     std::string statusBody() const {
         const double fps = std::isfinite(fps_) ? std::round(fps_ * 100) / 100 : 0.0;
-        return std::format(R"({{"state":{},"device":{},"preset":{},"fps":{},"width":{},"height":{},"statusText":{}}})",
+        return std::format(R"({{"state":{},"device":{},"preset":{},"fps":{},"width":{},"height":{},"statusText":{},"errorCode":{}}})",
                            jsonQuote(stateName(phase_)), jsonQuote(utf8(device_)), jsonQuote(utf8(currentPreset_)), fps, width_, height_,
-                           jsonQuote(statusText_));
+                           jsonQuote(statusText_), jsonQuote(errorCode_));
     }
 
     HWND window_;
@@ -784,6 +817,9 @@ private:
     std::optional<PendingStart> pending_;
     uint64_t nextBusyCheck_ = 0;
     uint64_t startGeneration_ = 0;
+    bool resolverBusy_ = false;          // one start preparation in flight at most
+    std::optional<QueuedStart> queuedStart_;
+    std::string errorCode_;              // machine-readable reason for /status
     uint64_t opened_ = 0;
     std::wstring device_, currentPreset_;
     std::string message_, statusText_, headerText_;
@@ -844,7 +880,7 @@ void watchParent(HANDLE parent, HWND window) {
     std::thread([parent, window] {
         WaitForSingleObject(parent, INFINITE);
         CloseHandle(parent);
-        armExitDeadline("parent process ended");
+        armExitDeadline("parent process ended", 0);
         PostMessageW(window, kQuitMessage, 0, 0);
     }).detach();
 }
@@ -929,7 +965,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
         }
         if (token) SecureZeroMemory(token->data(), token->size());
         // One deadline for everything below (the parent or /quit may have armed it already).
-        armExitDeadline("shutdown");
+        armExitDeadline("shutdown", UINT(exitCode));
         const bool idle = host->shutdown();
         const bool serverStopped = server.stop(exitTimeLeft(150));
         log::info("headless", std::format("exit code={} engineIdle={} serverStopped={}", exitCode, idle, serverStopped));
@@ -937,7 +973,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
         if (!idle || !serverStopped) {
             // A driver call or a request thread is still running: end now rather than
             // wait on it (the app expects the exit within 2 s).
-            TerminateProcess(GetCurrentProcess(), UINT(exitCode));
+            TerminateProcess(GetCurrentProcess(), g_exitCode.load());
         }
         SetWindowLongPtrW(window, GWLP_USERDATA, 0);
     }

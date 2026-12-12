@@ -34,7 +34,10 @@ THIRD_PARTY_NOTICES.md).
   `VEYRA_TEST_HEADLESS_REPLAY` (a file replayed through the live capture scheduler instead of a capture card) and
   `VEYRA_TEST_HEADLESS_STALL_MS` (a stuck driver). The Windows CI builds both, runs the tests on WARP against the
   test build, checks that the shipped exe contains none of the switches, and adds `veyra-headless.exe` to the
-  portable package. Files: `apps/veyra-headless/main.cpp`, `apps/veyra-headless/HeadlessControl.h`,
+  portable package. The control contract (routes, status and error codes, the exit deadline, the shared-output
+  names) is in [docs/HEADLESS.md](docs/HEADLESS.md). `CapturePreferenceStore` gains `tryLoad()`, which tells a file
+  that cannot be read or parsed apart from a valid one (`load()` is unchanged). Files: `docs/HEADLESS.md`,
+  `apps/veyra/ui/CapturePreferenceStore.h`, `apps/veyra-headless/main.cpp`, `apps/veyra-headless/HeadlessControl.h`,
   `apps/veyra-headless/HeadlessControl.cpp`, `tests/unit/HeadlessControlTests.cpp`,
   `tests/integration/HeadlessTests.cpp`, `include/veyra/gfx/D3D12DeviceContext.h`, `src/gfx/D3D12DeviceContext.cpp`,
   `CMakeLists.txt`, `.github/workflows/windows-build.yml`.

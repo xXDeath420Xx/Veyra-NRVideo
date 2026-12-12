@@ -6,6 +6,7 @@
 #include <sstream>
 #include <string>
 #include <map>
+#include <optional>
 #include "veyra/source/CaptureFrameRate.h"
 #include "veyra/source/CaptureColorOverride.h"
 #include "veyra/source/CaptureCardSource.h"
@@ -28,21 +29,26 @@ class CapturePreferenceStore {
     std::filesystem::path path_;
 public:
     explicit CapturePreferenceStore(std::filesystem::path folder):path_(std::move(folder)/"capture-preferences.v1"){}
-    CapturePreferences load()const {
+    // CertiFried build: nullopt when the file exists but cannot be read or parsed;
+    // a missing file is valid (defaults). load() keeps its behaviour.
+    std::optional<CapturePreferences> tryLoad()const {
+        std::error_code missing;
+        if(!std::filesystem::exists(path_,missing))return missing?std::nullopt:std::optional<CapturePreferences>(CapturePreferences{});
         std::ifstream file(path_,std::ios::binary|std::ios::ate);
-        if(!file)return {};
+        if(!file)return std::nullopt;
         const std::streamoff size=file.tellg();
-        if(size<=0||size>65536||size%sizeof(wchar_t))return {};
+        if(size<=0||size>65536||size%sizeof(wchar_t))return std::nullopt;
         std::wstring data(size_t(size)/sizeof(wchar_t),0);file.seekg(0);
-        if(!file.read(reinterpret_cast<char*>(data.data()),size))return {};
+        if(!file.read(reinterpret_cast<char*>(data.data()),size))return std::nullopt;
         std::wistringstream in(data);std::wstring magic;int version=0;CapturePreferences result;
         if(!(in>>magic>>version>>std::quoted(result.videoPath)>>std::quoted(result.formatKey)>>result.audioMode>>std::quoted(result.audioPath)>>result.colorOverride)||
-           magic!=L"VEYRA_CAPTURE"||(version<1||version>4)||(!source::captureAudioIsWasapi(result.audioMode)&&(result.audioMode< -2||result.audioMode>0))||!source::validCaptureColorOverride(result.colorOverride))return {};
-        if(version>=2){int dismissed=0;if(!(in>>dismissed)||(dismissed!=0&&dismissed!=1))return {};result.formatHintDismissed=dismissed!=0;}
-        if(version>=3&&(!(in>>result.requestedFps)||!source::validCaptureFrameRate(result.requestedFps)))return {};
-        if(version>=4){unsigned count=0;if(!(in>>count)||count>128)return {};for(unsigned i=0;i<count;++i){std::wstring device;unsigned color=0;if(!(in>>std::quoted(device)>>color)||device.empty()||!source::validCaptureColorOverride(color)||!result.deviceColors.emplace(device,color).second)return {};}}
-        in>>std::ws;return in.eof()?result:CapturePreferences{};
+           magic!=L"VEYRA_CAPTURE"||(version<1||version>4)||(!source::captureAudioIsWasapi(result.audioMode)&&(result.audioMode< -2||result.audioMode>0))||!source::validCaptureColorOverride(result.colorOverride))return std::nullopt;
+        if(version>=2){int dismissed=0;if(!(in>>dismissed)||(dismissed!=0&&dismissed!=1))return std::nullopt;result.formatHintDismissed=dismissed!=0;}
+        if(version>=3&&(!(in>>result.requestedFps)||!source::validCaptureFrameRate(result.requestedFps)))return std::nullopt;
+        if(version>=4){unsigned count=0;if(!(in>>count)||count>128)return std::nullopt;for(unsigned i=0;i<count;++i){std::wstring device;unsigned color=0;if(!(in>>std::quoted(device)>>color)||device.empty()||!source::validCaptureColorOverride(color)||!result.deviceColors.emplace(device,color).second)return std::nullopt;}}
+        in>>std::ws;if(!in.eof())return std::nullopt;return result;
     }
+    CapturePreferences load()const {return tryLoad().value_or(CapturePreferences{});}
     bool save(const CapturePreferences& p)const {
         if((!source::captureAudioIsWasapi(p.audioMode)&&(p.audioMode< -2||p.audioMode>0))||!source::validCaptureColorOverride(p.colorOverride)||!source::validCaptureFrameRate(p.requestedFps)||p.deviceColors.size()>128)return false;
         std::error_code ec;std::filesystem::create_directories(path_.parent_path(),ec);if(ec)return false;

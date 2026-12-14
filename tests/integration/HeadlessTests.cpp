@@ -48,6 +48,7 @@ using Clock = std::chrono::steady_clock;
 double seconds(Clock::time_point since) { return std::chrono::duration<double>(Clock::now() - since).count(); }
 
 constexpr char kBusyText[] = "Veyra's window is open. Close it to use Veyra inside CertiFried Studio.";
+constexpr char kInstallText[] = "Install Veyra to use this.";
 constexpr wchar_t kPresetName[] = L"CertiFried test (no effects)";
 
 std::string randomHex(size_t digits) {
@@ -304,6 +305,14 @@ int wmain(int argc, wchar_t** argv) {
     fs::create_directories(work / L"data1");
     fs::create_directories(work / L"data2");
     fs::create_directories(work / L"data3");
+    fs::create_directories(work / L"data0");
+    // A stand-in for the user's Veyra version folder: one vendor runtime file (never
+    // loaded: the test preset has no effects). Only its presence is checked.
+    const auto stubRoot = work / L"veyra-install" / L"versions" / L"2.2.5";
+    const auto stubRuntime = stubRoot / L"runtime_local" / L"amd" / L"fidelityfx" / L"amd_fidelityfx_loader_dx12.dll";
+    fs::create_directories(stubRuntime.parent_path());
+    { std::ofstream(stubRuntime, std::ios::binary) << "stub"; }
+    const auto rootArg = L" --runtime-root \"" + stubRoot.wstring() + L"\"";
     const auto pattern = work / L"pattern.y4m";
     // 256x144 at 30 fps for 40 s: longer than the test, so the end of the file
     // never stands in for a stop.
@@ -312,13 +321,64 @@ int wmain(int argc, wchar_t** argv) {
     SetEnvironmentVariableW(L"VEYRA_TEST_HEADLESS_REPLAY", pattern.c_str());
     const std::string token = randomHex(48);
 
+    // --- run 0: no Veyra install (--runtime-root) -------------------------------
+    // Without vendor runtimes the status says to install Veyra and starts are refused,
+    // also autoResume; a runtime that appears later is seen at the next start.
+    {
+        const auto data = work / L"data0";
+        {
+            std::ofstream prefs(data / L"qml-preferences.v1.json", std::ios::binary);
+            prefs << R"({"autoResume": true, "lastSource": {"kind": "capture", "label": "Test"}})";
+        }
+        const auto missingRoot = work / L"no-such-veyra" / L"versions" / L"2.2.5";
+        const auto emptyRoot = work / L"empty-veyra" / L"versions" / L"2.2.5";
+        fs::create_directories(emptyRoot);
+        const std::wstring variants[] = {L"", L" --runtime-root \"" + missingRoot.wstring() + L"\"", L" --runtime-root \"" + emptyRoot.wstring() + L"\""};
+        const char* names[] = {"no --runtime-root", "a runtime root that does not exist", "a runtime root without runtimes"};
+        for (size_t v = 0; v < std::size(variants); ++v) {
+            const auto session = randomHex(16);
+            Child child;
+            const auto launchArgs = L"--session " + headless::wide(session) + L" --control-port 0 --data-dir \"" + data.wstring() + L"\"" + variants[v];
+            if (!check(launch(exe, launchArgs, token, child), std::format("ready with {}", names[v]))) {
+                std::cout << "ready line: " << child.ready << std::endl;
+                continue;
+            }
+            const auto port = child.port;
+            Header header(session);
+            auto status = http(port, "GET", "/status", token);
+            check(status.field("state") == "error" && status.field("errorCode") == "runtime_missing" && status.field("statusText") == kInstallText,
+                  std::format("{}: status error / runtime_missing / install text: {}", names[v], status.body));
+            check(header.status() == engine::kSharedFrameError && header.text() == kInstallText, std::format("{}: header shows the install text", names[v]));
+            auto reply = http(port, "POST", "/start", token, {}, "{}");
+            check(reply.status == 409 && reply.field("error") == "runtime_missing", std::format("{}: start refused with 409 runtime_missing: {}", names[v], reply.body));
+            std::this_thread::sleep_for(1000ms);
+            check(header.frames() == 0, std::format("{}: no frames (autoResume and start did not open the device)", names[v]));
+            reply = http(port, "POST", "/stop", token);
+            check(reply.status == 200 && reply.field("errorCode") == "runtime_missing", std::format("{}: stop keeps reporting the missing install: {}", names[v], reply.body));
+            check(http(port, "GET", "/presets", token).status == 200, std::format("{}: other requests still work", names[v]));
+            if (v == 2) {
+                const auto late = emptyRoot / L"runtime_local" / L"intel" / L"experimental" / L"libxess_fg.dll";
+                fs::create_directories(late.parent_path());
+                { std::ofstream(late, std::ios::binary) << "stub"; }
+                reply = http(port, "POST", "/start", token, {}, "{}");
+                check(reply.status == 202 && reply.field("state") == "starting", "a runtime installed later is seen at the next start: " + reply.body);
+                check(waitFor([&] { return http(port, "GET", "/status", token).field("state") == "running"; }, 10s), "and the capture runs");
+                http(port, "POST", "/stop", token);
+            }
+            check(http(port, "POST", "/quit", token).status == 200 && WaitForSingleObject(child.process, 2000) == WAIT_OBJECT_0,
+                  std::format("{}: quits within 2 s", names[v]));
+        }
+        check(!fs::exists(work / L"no-such-veyra"), "a runtime root that does not exist is not created");
+        check(readFile(data / L"headless.log").find("vendor runtimes: root=none") != std::string::npos, "the log names the missing root");
+    }
+
     // --- run 1: control, preset, start/stop, device busy, quit -------------------
     {
         const auto data = work / L"data1";
         seedPreset(data);
         const auto session = randomHex(16);
         Child child;
-        const auto launchArgs = L"--session " + headless::wide(session) + L" --control-port 0 --data-dir \"" + data.wstring() + L"\"";
+        const auto launchArgs = L"--session " + headless::wide(session) + L" --control-port 0 --data-dir \"" + data.wstring() + L"\"" + rootArg;
         if (!check(launch(exe, launchArgs, token, child), "ready line {\"ready\":true,\"port\":p} on stdout")) {
             std::cout << "ready line: " << child.ready << std::endl;
             return 1;
@@ -467,7 +527,7 @@ int wmain(int argc, wchar_t** argv) {
         const auto session = randomHex(16);
         Child child;
         const auto launchArgs = L"--session " + headless::wide(session) + L" --control-port 0 --data-dir \"" + data.wstring() +
-                                L"\" --parent-pid " + std::to_wstring(parent.dwProcessId);
+                                L"\" --parent-pid " + std::to_wstring(parent.dwProcessId) + rootArg;
         if (check(launch(exe, launchArgs, token, child), "second instance ready")) {
             Header header(session);
             const auto port = child.port;
@@ -519,7 +579,7 @@ int wmain(int argc, wchar_t** argv) {
         SetEnvironmentVariableW(L"VEYRA_TEST_HEADLESS_STALL_MS", L"4000");
         const auto session = randomHex(16);
         Child child;
-        const auto launchArgs = L"--session " + headless::wide(session) + L" --control-port 0 --data-dir \"" + data.wstring() + L"\"";
+        const auto launchArgs = L"--session " + headless::wide(session) + L" --control-port 0 --data-dir \"" + data.wstring() + L"\"" + rootArg;
         const bool ready = check(launch(exe, launchArgs, token, child), "third instance ready while the window holds the profile");
         SetEnvironmentVariableW(L"VEYRA_TEST_HEADLESS_STALL_MS", nullptr);
         if (ready) {

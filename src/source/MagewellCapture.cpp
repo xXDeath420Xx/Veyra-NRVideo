@@ -17,6 +17,7 @@
 #include <thread>
 
 #include "veyra/Log.h"
+#include "veyra/RuntimePaths.h"
 
 #ifdef VEYRA_HAS_MAGEWELL
 // Magewell's own headers (MWCapture SDK 3.3.1.1596, kept outside the source tree under
@@ -64,6 +65,8 @@ std::wstring instanceOf(std::wstring_view path) {
 }
 
 std::filesystem::path programDirectory() {
+    // CertiFried build: veyra-headless --runtime-root (the Veyra install's version folder).
+    if (auto root = veyra::runtime::runtimeRoot(); !root.empty()) return root;
     wchar_t buffer[MAX_PATH * 4]{};
     const DWORD length = GetModuleFileNameW(nullptr, buffer, DWORD(std::size(buffer)));
     return std::filesystem::path(std::wstring(buffer, length)).parent_path();

@@ -10,11 +10,29 @@ Tests: `tests/unit/HeadlessControlTests.cpp`, `tests/integration/HeadlessTests.c
 
 ```
 veyra-headless.exe --session <16 hex> --control-port <0..65535> [--data-dir <folder>] [--parent-pid <pid>]
+                   [--runtime-root <Veyra version folder>]
 ```
 
 - **`--session`:** names the shared-output objects (see "Frames").
 - **`--control-port 0`:** picks a free port.
-- **`--data-dir`:** defaults to the Veyra profile next to the executable (`runtime_local\user-data-2.0.0`).
+- **`--data-dir`:** defaults to the Veyra profile next to the executable (`runtime_local\user-data-2.0.0`), or, with
+  `--runtime-root`, to that install's profile. The app always passes it.
+- **`--runtime-root`:** the user's installed Veyra version folder (for a managed install
+  `<install>\versions\<version>`, the folder `current-version.txt` names). The vendor runtimes are loaded from it,
+  laid out as that folder lays them out; none ships with `veyra-headless.exe`:
+  - NVIDIA NGX (DLSS, RTX Video, DLSS-G, NR, TrueHDR): `runtime\experimental\` with `runtime\config\ngx-local.json`
+    (or `runtime_local\nvidia\` when there is no `runtime\`), NVIDIA VFG in `runtime\nvidia-vfg\`;
+  - AMD FidelityFX: `runtime_local\amd\fidelityfx\`; Intel XeSS: `runtime_local\intel\experimental\`;
+  - Magewell `runtime\magewell\`, RIFE `runtime\rife\`, face models `runtime\models\`.
+
+  It must be a local absolute path (`X:\...`; no UNC, `\\?\`, `.`/`..` parts, `:` streams or device names), else the
+  ready line reports an error and the exit code is 2. Shaders still come from `shaders\` next to the executable, and
+  logs stay with the executable: nothing is written into the install. A folder that does not exist is not used (and
+  not created). **Without `--runtime-root`, or when the folder has none of the NVIDIA, AMD and Intel runtimes, the
+  state is `error` with `errorCode` `runtime_missing` and `statusText` "Install Veyra to use this."**; `/start` answers
+  **409** `runtime_missing`, autoResume does not start, and nothing is downloaded. The runtimes are checked again at
+  every start, so installing Veyra later is seen without a restart. When only some families are missing, starts run;
+  if the engine then fails, `statusText` adds which families were not in the install.
 - **`--parent-pid`:** when that process ends, Veyra stops and the process ends within 2 s. Its handle is opened
   before anything else. If it cannot be opened, the ready line reports an error and the exit code is 2.
 - **Token:** written by the app to **stdin as one line**, 16 to 256 characters of `[A-Za-z0-9-_.~+/=]`. It is never on
@@ -46,7 +64,7 @@ Error bodies look like `{"ok":false,"error":"<code>","message":"<plain English>"
 | `GET /status` | **200** `{"state","device","preset","fps","width","height","statusText","errorCode"}` (see "Status") |
 | `GET /devices` | **200** `{"devices":[{"id","name","selected"}],"stale":bool,"refreshing":bool}` |
 | `GET /presets` | **200** `{"presets":["name", ...]}`, read only from the window's `presets.v1` |
-| `POST /start` `{"device"?: id or name, "preset"?: name}` | **202** with the status body, state `starting`. **200** with state `device_busy` while the Veyra window is open. **404** `preset_not_found`, **409** `node_preset` / `preset_rejected` / `preset_invalid` / `preset_refused` (the named preset could not be applied; nothing is started) |
+| `POST /start` `{"device"?: id or name, "preset"?: name}` | **202** with the status body, state `starting`. **200** with state `device_busy` while the Veyra window is open. **404** `preset_not_found`, **409** `runtime_missing` (no Veyra install; see `--runtime-root`), `node_preset` / `preset_rejected` / `preset_invalid` / `preset_refused` (the named preset could not be applied; nothing is started) |
 | `POST /stop` | **200** with the status body. Stops the engine whatever it is doing, and cancels any start being prepared or queued |
 | `POST /preset` `{"name"}` | **200** `{"ok":true,"preset","saved"}`. **400** `name_required`. **404** `preset_not_found`. **409** `device_busy` (window open; nothing is written), `node_preset`, `preset_rejected`, `preset_invalid`, `preset_refused`, `session_invalid` |
 | `POST /quit` | **200** `{"ok":true}`; the process ends within 2 s |
@@ -76,7 +94,7 @@ The states follow `starting` → `running` (frames flow) or `starting` → `erro
 | `running` | Frames are published. Header status `ok`. |
 | `stopping` | The engine is closing. Header status `no_signal`. |
 | `device_busy` | The Veyra window holds this profile. The device is not opened, and the start runs on its own once the window closes. Header status `device_busy`. |
-| `error` | The last start failed. Header status `error`. |
+| `error` | The last start failed, or there is no Veyra install (`runtime_missing`). Header status `error`. |
 
 `statusText` is plain English for the user. The header's `statusText` carries the same text, except while running.
 
@@ -84,6 +102,7 @@ The states follow `starting` → `running` (frames flow) or `starting` → `erro
 
 | `errorCode` | Cause |
 |---|---|
+| `runtime_missing` | No Veyra install: no `--runtime-root`, or none of the NVIDIA, AMD and Intel runtimes in it (state `error`, starts refused). |
 | `device_busy` | The Veyra window is open with this profile. |
 | `no_device` | No device was given and none is remembered. |
 | `device_not_found` | The device is not connected. |

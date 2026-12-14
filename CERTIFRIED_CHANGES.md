@@ -50,3 +50,15 @@ THIRD_PARTY_NOTICES.md).
   publishes the prerelease `certifried-<tag>-<n>` (portable zip and `SHA256SUMS`). Merging `sync/<tag>` into `certifried`
   stays manual. It never pushes to or opens anything on upstream. Pushing workflow files needs the repository secret
   `VEYRA_SYNC_TOKEN`; a manual run has a `dry_run` input that only reports.
+- 2026-12-13: `veyra-headless.exe --runtime-root <Veyra version folder>`. The NVIDIA (NGX), AMD FidelityFX, Intel XeSS,
+  Magewell and other vendor runtimes are loaded from the user's installed Veyra, laid out as its version folder lays
+  them out (`runtime::setRuntimeRoot`: the runtime paths resolve as if the executable were in that folder; shaders
+  still come from next to the executable and logs stay with it, so nothing is written into the install). Without it,
+  or when the folder has none of the NVIDIA, AMD and Intel runtimes, the status is `error` / `runtime_missing`
+  ("Install Veyra to use this."), starts and autoResume are refused, and nothing is downloaded; the check runs again
+  at every start. The path must be a local absolute folder (no UNC, `\\?\`, `..`, streams or device names). The
+  package also carries zlib's licence (`licenses/zlib/LICENSE.txt`; `z.dll` ships with FFmpeg). Files:
+  `include/veyra/RuntimePaths.h`, `src/base/RuntimePaths.cpp`, `src/source/MagewellCapture.cpp`,
+  `apps/veyra-headless/main.cpp`, `apps/veyra-headless/HeadlessControl.h`, `apps/veyra-headless/HeadlessControl.cpp`,
+  `tests/unit/HeadlessControlTests.cpp`, `tests/integration/HeadlessTests.cpp`, `docs/HEADLESS.md`,
+  `licenses/zlib/LICENSE.txt`.

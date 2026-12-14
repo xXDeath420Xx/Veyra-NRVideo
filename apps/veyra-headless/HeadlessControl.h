@@ -46,8 +46,14 @@ struct Arguments {
 bool validSession(std::wstring_view session);
 // --runtime-root: a local absolute path "X:\..." (either slash), at most 1024 characters, no
 // "." or ".." part, no other ":" (alternate data streams), no UNC or "\\?\" / "\\.\" form, no
-// control characters, no part ending in a dot or a space. Vendor DLLs are loaded from it.
+// control characters, no part ending in a dot or a space, not a drive root alone. Vendor DLLs are loaded from it.
 bool validRuntimeRoot(std::wstring_view path);
+// "C:\a\" -> "C:\a" (a drive root keeps its separator).
+std::filesystem::path withoutTrailingSeparators(std::filesystem::path path);
+// Whether `child` is `parent` or inside it, after resolving both (junctions, 8.3 names, case).
+bool pathInside(const std::filesystem::path& child, const std::filesystem::path& parent);
+// With --runtime-root, --data-dir is required and must not be inside the runtime root
+// (nothing is written into the Veyra install's version folder).
 bool parseArguments(std::span<const std::wstring> args, Arguments& out, std::string& error);
 
 // --- vendor runtimes ----------------------------------------------------------

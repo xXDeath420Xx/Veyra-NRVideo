@@ -90,13 +90,30 @@ int main() {
         Arguments a;
         std::string error;
         const auto withRoot = [&](const std::wstring& root) {
-            return parseArguments(std::vector<std::wstring>{L"--session", L"0123456789abcdef", L"--control-port", L"0", L"--runtime-root", root}, a = {}, error);
+            return parseArguments(std::vector<std::wstring>{L"--session", L"0123456789abcdef", L"--control-port", L"0", L"--data-dir", L"D:\\Profile",
+                                                            L"--runtime-root", root}, a = {}, error);
         };
         check(withRoot(L"C:\\Users\\x y\\Apps\\Veyra\\versions\\2.2.5-0123456789ab") &&
                   a.runtimeRoot == L"C:\\Users\\x y\\Apps\\Veyra\\versions\\2.2.5-0123456789ab",
               "runtime root parses");
-        check(withRoot(L"d:/Veyra/versions/2.2.5/") && a.runtimeRoot == L"d:\\Veyra\\versions\\2.2.5\\",
-              "forward slashes and a trailing slash are accepted and made Windows-style");
+        check(withRoot(L"d:/Veyra/versions/2.2.5/") && a.runtimeRoot == L"d:\\Veyra\\versions\\2.2.5" && a.runtimeRoot.has_filename(),
+              "forward slashes are made Windows-style and a trailing separator is dropped");
+        check(withRoot(L"C:\\Veyra\\versions\\2.2.5\\") && a.runtimeRoot == L"C:\\Veyra\\versions\\2.2.5", "a trailing backslash is dropped");
+        check(!withRoot(L"C:\\") && !withRoot(L"C:/"), "a drive root alone is refused");
+        check(!parseArguments(std::vector<std::wstring>{L"--session", L"0123456789abcdef", L"--control-port", L"0", L"--runtime-root", L"C:\\Veyra"}, a = {}, error) &&
+                  error.find("--data-dir") != std::string::npos,
+              "--runtime-root without --data-dir is refused (nothing may default into the install)");
+        for (const auto* inside : {L"C:\\Veyra\\versions\\2.2.5", L"C:\\veyra\\VERSIONS\\2.2.5\\runtime_local\\user-data-2.0.0", L"c:/Veyra/versions/2.2.5/x"})
+            check(!parseArguments(std::vector<std::wstring>{L"--session", L"0123456789abcdef", L"--control-port", L"0", L"--data-dir", inside,
+                                                            L"--runtime-root", L"C:\\Veyra\\versions\\2.2.5\\"}, a = {}, error) &&
+                      error.find("inside") != std::string::npos,
+                  "--data-dir inside --runtime-root is refused: " + utf8(inside));
+        check(parseArguments(std::vector<std::wstring>{L"--session", L"0123456789abcdef", L"--control-port", L"0", L"--data-dir",
+                                                       L"C:\\Veyra\\runtime_local\\user-data-2.0.0", L"--runtime-root", L"C:\\Veyra\\versions\\2.2.5"}, a = {}, error),
+              "the install's own profile (beside the version folder) is allowed");
+        check(parseArguments(std::vector<std::wstring>{L"--session", L"0123456789abcdef", L"--control-port", L"0", L"--data-dir",
+                                                       L"C:\\Veyra\\versions\\2.2.50", L"--runtime-root", L"C:\\Veyra\\versions\\2.2.5"}, a = {}, error),
+              "a sibling whose name only starts like the root is not inside it");
         check(parseArguments(std::vector<std::wstring>{L"--session", L"0123456789abcdef", L"--control-port", L"0"}, a = {}, error) && a.runtimeRoot.empty(),
               "runtime root is optional");
         const std::vector<std::wstring> bad{L"", L"Veyra\\versions\\2.2.5", L"\\Veyra", L"\\\\server\\share\\Veyra",
@@ -106,8 +123,8 @@ int main() {
                                             L"C:\\Veyra\\a\nb", L"C:\\" + std::wstring(1100, L'a')};
         for (const auto& root : bad) check(!withRoot(root), "runtime root refused: " + utf8(root.substr(0, 40)));
         check(withRoot(L"C:\\Veyra\\CONSOLE") && withRoot(L"C:\\Veyra\\com10"), "names that only start like a device are folders");
-        check(!parseArguments(std::vector<std::wstring>{L"--session", L"0123456789abcdef", L"--control-port", L"0", L"--runtime-root", L"C:\\a",
-                                                        L"--runtime-root", L"C:\\b"}, a = {}, error),
+        check(!parseArguments(std::vector<std::wstring>{L"--session", L"0123456789abcdef", L"--control-port", L"0", L"--data-dir", L"D:\\p",
+                                                        L"--runtime-root", L"C:\\a", L"--runtime-root", L"C:\\b"}, a = {}, error),
               "runtime root given twice refused");
     }
     // --- vendor runtimes in a Veyra version folder ----------------------------
@@ -162,6 +179,11 @@ int main() {
               "shaders still come from next to the executable when it has them");
         found = findVendorRuntimes(veyra::runtime::localRuntimeDirectory(), veyra::runtime::localDataDirectory());
         check(found.nvidia && found.intel && !found.amd, "the headless check sees the version folder's runtimes");
+        veyra::runtime::setRuntimeRoot(version.wstring() + L"\\");
+        check(veyra::runtime::userDataDirectory() == root / L"install" / L"runtime_local" && veyra::runtime::applicationRoot() == version,
+              "a root given with a trailing backslash is still the managed version folder (user data outside it)");
+        check(!pathInside(veyra::runtime::userDataDirectory(), version) && pathInside(version / L"runtime_local", version / L"."),
+              "the managed profile is not inside the version folder; pathInside sees a child");
         veyra::runtime::setRuntimeRoot(loose);
         check(veyra::runtime::applicationRoot() == loose && veyra::runtime::localRuntimeDirectory() == loose / L"runtime_local" / L"nvidia" &&
                   veyra::runtime::userDataDirectory() == loose / L"runtime_local",

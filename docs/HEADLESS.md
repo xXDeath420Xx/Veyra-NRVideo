@@ -15,8 +15,10 @@ veyra-headless.exe --session <16 hex> --control-port <0..65535> [--data-dir <fol
 
 - **`--session`:** names the shared-output objects (see "Frames").
 - **`--control-port 0`:** picks a free port.
-- **`--data-dir`:** defaults to the Veyra profile next to the executable (`runtime_local\user-data-2.0.0`), or, with
-  `--runtime-root`, to that install's profile. The app always passes it.
+- **`--data-dir`:** defaults to the Veyra profile next to the executable (`runtime_local\user-data-2.0.0`). **Required
+  with `--runtime-root`, and it must not be inside the runtime root** (else the ready line reports an error and the
+  exit code is 2), so nothing is ever written into the install's version folder. The app always passes it (the
+  install's profile, `<install>\runtime_local\user-data-2.0.0`, is beside the version folder and allowed).
 - **`--runtime-root`:** the user's installed Veyra version folder (for a managed install
   `<install>\versions\<version>`, the folder `current-version.txt` names). The vendor runtimes are loaded from it,
   laid out as that folder lays them out; none ships with `veyra-headless.exe`:
@@ -25,8 +27,8 @@ veyra-headless.exe --session <16 hex> --control-port <0..65535> [--data-dir <fol
   - AMD FidelityFX: `runtime_local\amd\fidelityfx\`; Intel XeSS: `runtime_local\intel\experimental\`;
   - Magewell `runtime\magewell\`, RIFE `runtime\rife\`, face models `runtime\models\`.
 
-  It must be a local absolute path (`X:\...`; no UNC, `\\?\`, `.`/`..` parts, `:` streams or device names), else the
-  ready line reports an error and the exit code is 2. Shaders still come from `shaders\` next to the executable, and
+  It must be a local absolute folder (`X:\...`, not a drive root; no UNC, `\\?\`, `.`/`..` parts, `:` streams or
+  device names), else the ready line reports an error and the exit code is 2. A trailing separator is dropped. Shaders still come from `shaders\` next to the executable, and
   logs stay with the executable: nothing is written into the install. A folder that does not exist is not used (and
   not created). **Without `--runtime-root`, or when the folder has none of the NVIDIA, AMD and Intel runtimes, the
   state is `error` with `errorCode` `runtime_missing` and `statusText` "Install Veyra to use this."**; `/start` answers

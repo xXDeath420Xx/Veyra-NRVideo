@@ -333,6 +333,7 @@ bool validRuntimeRoot(std::wstring_view path) {
     if (!((drive >= L'A' && drive <= L'Z') || (drive >= L'a' && drive <= L'z')) || path[1] != L':' || (path[2] != L'\\' && path[2] != L'/'))
         return false;
     std::wstring_view rest = path.substr(3);
+    bool named = false; // a drive root alone is not a Veyra folder
     while (!rest.empty()) {
         const auto end = rest.find_first_of(L"\\/");
         const auto part = rest.substr(0, end);
@@ -343,9 +344,35 @@ bool validRuntimeRoot(std::wstring_view path) {
         }
         if (part == L"." || part == L".." || part.back() == L'.' || part.back() == L' ') return false;
         if (reservedDeviceName(part)) return false;
+        named = true;
         for (const wchar_t c : part)
             if (c < 0x20 || c == L':' || c == L'*' || c == L'?' || c == L'"' || c == L'<' || c == L'>' || c == L'|') return false;
     }
+    return named;
+}
+
+std::filesystem::path withoutTrailingSeparators(std::filesystem::path path) {
+    while (!path.has_filename() && path.has_relative_path()) path = path.parent_path();
+    return path;
+}
+
+bool pathInside(const std::filesystem::path& child, const std::filesystem::path& parent) {
+    // Resolved as Windows resolves them (junctions, 8.3 names), compared without case.
+    const auto resolve = [](const std::filesystem::path& p) {
+        std::error_code ec;
+        auto r = std::filesystem::weakly_canonical(p, ec);
+        if (ec) r = std::filesystem::absolute(p, ec).lexically_normal();
+        return withoutTrailingSeparators(r.make_preferred());
+    };
+    const auto c = resolve(child), p = resolve(parent);
+    const auto upper = [](const std::filesystem::path& part) {
+        auto s = part.wstring();
+        for (auto& ch : s) ch = wchar_t(towupper(ch));
+        return s;
+    };
+    auto ci = c.begin();
+    for (auto pi = p.begin(); pi != p.end(); ++pi, ++ci)
+        if (ci == c.end() || upper(*pi) != upper(*ci)) return false;
     return true;
 }
 
@@ -375,7 +402,8 @@ bool parseArguments(std::span<const std::wstring> args, Arguments& out, std::str
             parent = true;
         } else if (name == L"--runtime-root") {
             if (runtimeRoot || !validRuntimeRoot(value)) { error = "--runtime-root needs a local absolute folder (X:\\...)"; return false; }
-            out.runtimeRoot = std::filesystem::path(value).lexically_normal().make_preferred();
+            // No trailing separator: Veyra's managed-install lookup reads the folder's own name.
+            out.runtimeRoot = withoutTrailingSeparators(std::filesystem::path(value).lexically_normal().make_preferred());
             runtimeRoot = true;
         } else {
             error = "unknown option " + utf8(name);
@@ -384,6 +412,10 @@ bool parseArguments(std::span<const std::wstring> args, Arguments& out, std::str
     }
     if (!session) { error = "--session is required"; return false; }
     if (!port) { error = "--control-port is required"; return false; }
+    // Nothing is ever written under the Veyra install's version folder: the profile (and
+    // headless.log in it) must be named, and must be somewhere else.
+    if (runtimeRoot && !dataDir) { error = "--runtime-root needs --data-dir (the Veyra profile folder)"; return false; }
+    if (runtimeRoot && pathInside(out.dataDir, out.runtimeRoot)) { error = "--data-dir must not be inside --runtime-root"; return false; }
     return true;
 }
 

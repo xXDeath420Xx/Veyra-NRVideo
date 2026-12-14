@@ -369,6 +369,22 @@ int wmain(int argc, wchar_t** argv) {
                   std::format("{}: quits within 2 s", names[v]));
         }
         check(!fs::exists(work / L"no-such-veyra"), "a runtime root that does not exist is not created");
+        // Nothing is written under the version folder: no default profile there.
+        const std::pair<std::wstring, const char*> refused[] = {
+            {L" --runtime-root \"" + stubRoot.wstring() + L"\"", "--runtime-root without --data-dir"},
+            {L" --data-dir \"" + (stubRoot / L"runtime_local" / L"user-data-2.0.0").wstring() + L"\" --runtime-root \"" + stubRoot.wstring() + L"\"",
+             "--data-dir inside --runtime-root"},
+        };
+        for (const auto& [args, name] : refused) {
+            Child child;
+            const bool ready = launch(exe, L"--session " + headless::wide(randomHex(16)) + L" --control-port 0" + args, token, child);
+            DWORD code = 99;
+            if (child.process && WaitForSingleObject(child.process, 5000) == WAIT_OBJECT_0) GetExitCodeProcess(child.process, &code);
+            check(!ready && child.ready.find("\"ready\":false") != std::string::npos && code == 2,
+                  std::format("{}: ready false and exit 2: {}", name, child.ready));
+        }
+        check(!fs::exists(stubRoot / L"runtime_local" / L"user-data-2.0.0") && !fs::exists(stubRoot / L"headless.log"),
+              "nothing was created in the runtime root");
         check(readFile(data / L"headless.log").find("vendor runtimes: root=none") != std::string::npos, "the log names the missing root");
     }
 

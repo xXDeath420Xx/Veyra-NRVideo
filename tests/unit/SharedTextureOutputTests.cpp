@@ -139,7 +139,7 @@ struct Producer {
 
 PresentCapture::Frame frameOf(ID3D12Resource* texture,DXGI_FORMAT format,unsigned w,unsigned h,uint32_t hdrMode=0,bool generated=false){
     PresentCapture::Frame f;f.texture=texture;f.format=format;f.width=w;f.height=h;f.hdrMode=hdrMode;
-    f.generated=generated;f.nativeWidth=w;f.nativeHeight=h;return f;
+    f.generated=generated;f.preferredWidth=w;f.preferredHeight=h;return f;
 }
 
 // The header as the consumer maps it.

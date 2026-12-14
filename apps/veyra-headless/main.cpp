@@ -217,10 +217,14 @@ std::variant<StartPlan, HttpResponse> resolveStart(const StartContext& c) {
     if (!format->supported) return failure(409, "format_unsupported", "Veyra cannot use the saved capture format. Choose another one in Veyra.");
     // Audio, as the window restores it.
     const auto audio = captureAudioDevices();
+    // v2.2.5: embedded audio also covers the GC573 HDMI pin, and the saved 5.1/7.1
+    // channel layout comes with the remembered device (QmlPlayerBridge_p.h restoreCaptureForm).
     int choice = source::kCaptureAudioDisabled;
+    unsigned audioChannels = 0;
     if (remembered) {
-        if (c.prefs.audioMode == source::kCaptureAudioFromVideoDevice) {
-            choice = source::kCaptureAudioFromVideoDevice;
+        audioChannels = c.prefs.audioChannels;
+        if (source::captureAudioIsEmbedded(c.prefs.audioMode)) {
+            choice = c.prefs.audioMode;
         } else if (!c.prefs.audioPath.empty()) {
             bool found = false;
             for (size_t k = 0; k < audio.size() && !found; ++k)
@@ -228,12 +232,14 @@ std::variant<StartPlan, HttpResponse> resolveStart(const StartContext& c) {
             if (!found) return failure(409, "audio_missing", "The saved audio input is not connected. Plug it in or choose another one in Veyra.");
         }
     } else {
-        choice = source::CaptureCardSource::recommendElgatoCaptureAudio(device.path, video, audio).value_or(source::kCaptureAudioDisabled);
+        // A device used for the first time: the window's matcher for every capture card (setCaptureDeviceId).
+        choice = source::CaptureCardSource::recommendCaptureAudio(device.path, video, audio).value_or(source::kCaptureAudioDisabled);
     }
     const auto* audioDevice = choice >= 0 && size_t(choice) < audio.size() ? &audio[size_t(choice)] : nullptr;
     const unsigned color = c.prefs.colorForDevice(device.path);
     const double fps = remembered ? c.prefs.requestedFps : 0;
-    plan.path = source::CaptureCardSource::makeCapturePath(unsigned(index), device, format->index, choice, audioDevice, color, fps, format->key);
+    plan.path = source::CaptureCardSource::makeCapturePath(unsigned(index), device, format->index, choice, audioDevice, color, fps, format->key,
+                                                           audioChannels);
     if (plan.path.empty()) return failure(500, "capture_path", "Veyra could not build the capture connection.");
     plan.deviceId = device.path;
     plan.label = device.name;
@@ -248,6 +254,7 @@ std::variant<StartPlan, HttpResponse> resolveStart(const StartContext& c) {
     if (plan.prefs.deviceColors.size() < 128 || plan.prefs.deviceColors.contains(device.path)) plan.prefs.deviceColors[device.path] = color;
     plan.prefs.audioPath = audioDevice ? audioDevice->path : std::wstring{};
     plan.prefs.audioMode = audioDevice ? audioDevice->audioMode() : choice;
+    plan.prefs.audioChannels = audioChannels;
     return plan;
 }
 

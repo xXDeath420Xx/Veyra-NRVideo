@@ -42,10 +42,10 @@ THIRD_PARTY_NOTICES.md).
   `tests/integration/HeadlessTests.cpp`, `include/veyra/gfx/D3D12DeviceContext.h`, `src/gfx/D3D12DeviceContext.cpp`,
   `CMakeLists.txt`, `.github/workflows/windows-build.yml`.
 - 2026-12-11: upstream watcher, `.github/workflows/certifried-veyra-watch.yaml` (daily and on demand). `CERTIFRIED_BASE`
-  holds the upstream release tag this branch is based on (it is `v2.2.2`, the newest release published before the fork
-  point; the fork is not on a release tag, and upstream's release tags are not ancestors of the code they ship, so
-  `git describe` cannot say). The workflow compares it with upstream's latest release (read only); when upstream is newer
-  it rebases `certifried` onto that tag in `sync/<tag>` (setting `CERTIFRIED_BASE`), opens an issue and stops on a
+  holds the upstream release tag this branch is based on (first `v2.2.2`, the newest release published before the fork
+  point, which was not on a release tag; since 2026-12-14 the branch is rebased onto the tag itself, see below).
+  The workflow compares it with upstream's latest release (read only); when upstream is newer it rebases
+  `certifried` onto that tag in `sync/<tag>` (setting `CERTIFRIED_BASE`), opens an issue and stops on a
   conflict, otherwise runs `windows-build.yml` on the branch (build, headless and shared-output tests) and on green
   publishes the prerelease `certifried-<tag>-<n>` (portable zip and `SHA256SUMS`). Merging `sync/<tag>` into `certifried`
   stays manual. It never pushes to or opens anything on upstream. Pushing workflow files needs the repository secret
@@ -71,3 +71,13 @@ THIRD_PARTY_NOTICES.md).
   `apps/veyra-headless/HeadlessControl.cpp`, `src/base/RuntimePaths.cpp`, `tests/unit/HeadlessControlTests.cpp`,
   `tests/integration/HeadlessTests.cpp`, `docs/HEADLESS.md`, `scripts/ci/make-ffmpeg-source.py`,
   `.github/workflows/certifried-veyra-watch.yaml`.
+- 2026-12-14: rebased onto upstream release `v2.2.5` (`CERTIFRIED_BASE` = `v2.2.5`; before, upstream main `f8e88cd2`
+  with base `v2.2.2`). Every change above was re-applied by hand on top of v2.2.5, keeping upstream's behaviour:
+  the remembered virtual camera goes after v2.2.5's new preference flags and tick code; the shared-texture output sits
+  beside v2.2.5's new capture overlays in `EngineController`; `CapturePreferenceStore::tryLoad()` reads v2.2.5's
+  version-5 file (5.1/7.1 audio channels). Adapted to v2.2.5: `veyra-headless` restores the capture audio as the
+  v2.2.5 window does (embedded audio includes the GC573 HDMI pin, the saved surround channel count is passed to the
+  capture path and saved again, and a device used for the first time gets the window's general capture-audio
+  matcher instead of the Elgato-only one); the shared-output test uses v2.2.5's `PresentCapture::Frame` field names.
+  Files: `CERTIFRIED_BASE`, `apps/veyra-headless/main.cpp`, `tests/unit/SharedTextureOutputTests.cpp`,
+  `CERTIFRIED_CHANGES.md`.

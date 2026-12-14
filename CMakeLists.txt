@@ -2186,6 +2186,9 @@ add_executable(veyra_sr_reconstruction_tests tests/integration/SrReconstructionT
   # CapturePreferenceStore.h: the window's header-only capture settings store.
   target_include_directories(veyra_headless PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/apps/veyra/ui)
   target_link_libraries(veyra_headless PRIVATE veyra_engine ws2_32)
+  # The same 8 MiB stack reserve as veyra_qml_ui: the engine thread (std::thread, image default) runs
+  # EngineController::run, whose frame outgrew 1 MiB in v2.2.5 (stack overflow at the first session).
+  target_link_options(veyra_headless PRIVATE /STACK:8388608)
   # No veyra_apply_warnings: the engine headers are not /W4 /WX clean (PreviewView.h).
   # The test build of the same program: it alone honours VEYRA_TEST_ALLOW_WARP,
   # VEYRA_TEST_HEADLESS_REPLAY and VEYRA_TEST_HEADLESS_STALL_MS. veyra-headless.exe
@@ -2199,6 +2202,7 @@ add_executable(veyra_sr_reconstruction_tests tests/integration/SrReconstructionT
     target_compile_definitions(veyra_headless_test PRIVATE VEYRA_HEADLESS_TEST_SWITCHES=1)
     target_include_directories(veyra_headless_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/apps/veyra/ui)
     target_link_libraries(veyra_headless_test PRIVATE veyra_engine ws2_32)
+    target_link_options(veyra_headless_test PRIVATE /STACK:8388608)
     add_dependencies(veyra_headless_tests veyra_headless_test)
   endif()
   add_executable(veyra_vfg_export_probe tests/integration/VfgExportProbe.cpp)

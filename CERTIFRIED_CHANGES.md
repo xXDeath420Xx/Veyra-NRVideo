@@ -78,6 +78,7 @@ THIRD_PARTY_NOTICES.md).
   version-5 file (5.1/7.1 audio channels). Adapted to v2.2.5: `veyra-headless` restores the capture audio as the
   v2.2.5 window does (embedded audio includes the GC573 HDMI pin, the saved surround channel count is passed to the
   capture path and saved again, and a device used for the first time gets the window's general capture-audio
-  matcher instead of the Elgato-only one); the shared-output test uses v2.2.5's `PresentCapture::Frame` field names.
-  Files: `CERTIFRIED_BASE`, `apps/veyra-headless/main.cpp`, `tests/unit/SharedTextureOutputTests.cpp`,
-  `CERTIFRIED_CHANGES.md`.
+  matcher instead of the Elgato-only one); the shared-output test uses v2.2.5's `PresentCapture::Frame` field names;
+  `veyra-headless.exe` (and its test build) reserve the same 8 MiB stack as `veyra_qml_ui` (v2.2.5's engine thread
+  overflowed the 1 MiB default at the first session). Files: `CERTIFRIED_BASE`, `apps/veyra-headless/main.cpp`,
+  `tests/unit/SharedTextureOutputTests.cpp`, `CMakeLists.txt`, `CERTIFRIED_CHANGES.md`.

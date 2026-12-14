@@ -62,3 +62,12 @@ THIRD_PARTY_NOTICES.md).
   `apps/veyra-headless/main.cpp`, `apps/veyra-headless/HeadlessControl.h`, `apps/veyra-headless/HeadlessControl.cpp`,
   `tests/unit/HeadlessControlTests.cpp`, `tests/integration/HeadlessTests.cpp`, `docs/HEADLESS.md`,
   `licenses/zlib/LICENSE.txt`.
+- 2026-12-13 (review fixes): with `--runtime-root`, `--data-dir` is required and may not be inside the runtime root,
+  and a trailing separator is dropped (the managed-install lookup needs the folder's own name), so nothing is ever
+  written into the install's version folder; a drive root alone is refused. `scripts/ci/make-ffmpeg-source.py` writes
+  `FFmpeg-<version>-source.tar.gz` (the upstream FFmpeg archive vcpkg downloads, SHA512-checked, and the exact vcpkg
+  overlay port with every patch), and `certifried-veyra-watch.yaml` attaches it to every prerelease next to the zip
+  (LGPL-2.1: source from the same place as the binaries). Files: `apps/veyra-headless/HeadlessControl.h`,
+  `apps/veyra-headless/HeadlessControl.cpp`, `src/base/RuntimePaths.cpp`, `tests/unit/HeadlessControlTests.cpp`,
+  `tests/integration/HeadlessTests.cpp`, `docs/HEADLESS.md`, `scripts/ci/make-ffmpeg-source.py`,
+  `.github/workflows/certifried-veyra-watch.yaml`.

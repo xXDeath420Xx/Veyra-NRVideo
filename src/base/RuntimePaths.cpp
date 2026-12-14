@@ -39,6 +39,8 @@ const std::filesystem::path& managedRoot()
 
 void setRuntimeRoot(std::filesystem::path root)
 {
+    // "...\versions\2.2.5\" must still be recognised as a managed version folder.
+    while (!root.has_filename() && root.has_relative_path()) root = root.parent_path();
     auto& o = runtimeRootOverride();
     o.managed = root.empty() ? std::filesystem::path{} : portable::rootFromVersionDirectory(root);
     o.root = std::move(root);

@@ -218,6 +218,13 @@ jobs:
       actions: read     # download the build artifact, read the run
       attestations: read # gh attestation verify
     steps:
+      # The synced commit's scripts make the FFmpeg corresponding-source archive (LGPL-2.1: the source from the
+      # same place as the binaries); it is attached to the release next to the zip.
+      - uses: actions/checkout@1af3b93b6815bc44a9784bd300feb67ff0d1eeb3 # v6.0.0
+        with:
+          ref: ${{ needs.sync.outputs.sha }}
+          path: src
+          persist-credentials: false
       - name: Publish the fork prerelease
         env:
           GH_TOKEN: ${{ github.token }}
@@ -244,9 +251,13 @@ jobs:
           mine=$(sha256sum "$zip" | cut -d' ' -f1)
           [ "$built" = "$mine" ] || { echo "::error::zip digest $mine does not match the build's $built"; exit 1; }
           printf '%s  %s\n' "$mine" "$name" > dl/SHA256SUMS
+          mkdir src-out
+          python3 src/scripts/ci/make-ffmpeg-source.py src src-out | tee -a dl/SHA256SUMS
+          sources=(src-out/FFmpeg-*-source.tar.gz)
+          [ "${#sources[@]}" = 1 ] || { echo "::error::expected one FFmpeg source archive, found ${#sources[@]}"; exit 1; }
           n=$(gh release list -R "$REPO" -L 200 --json tagName | jq --arg p "certifried-$TAG-" '[.[]|select(.tagName|startswith($p))]|length')
           rel="certifried-$TAG-$((n + 1))"
-          gh release create "$rel" "$zip" dl/SHA256SUMS -R "$REPO" --target "$SHA" --prerelease \
+          gh release create "$rel" "$zip" "${sources[0]}" dl/SHA256SUMS -R "$REPO" --target "$SHA" --prerelease \
             --title "CertiFried build of Veyra $TAG (#$((n + 1)))" \
-            --notes "Modified build of Veyra $TAG (GPL-3.0) for CertiFried Studio. Not an official Veyra release. Portable package without proprietary GPU runtimes; includes veyra-headless.exe. Built and tested by $GITHUB_SERVER_URL/$REPO/actions/runs/$RUN_ID from sync/$TAG. See CERTIFRIED_CHANGES.md. zip SHA256: $mine"
+            --notes "Modified build of Veyra $TAG (GPL-3.0) for CertiFried Studio. Not an official Veyra release. Portable package without proprietary GPU runtimes; includes veyra-headless.exe. FFmpeg (LGPL-2.1-or-later) corresponding source: $(basename "${sources[0]}"). Built and tested by $GITHUB_SERVER_URL/$REPO/actions/runs/$RUN_ID from sync/$TAG. See CERTIFRIED_CHANGES.md. zip SHA256: $mine"
           echo "published $rel" >> "$GITHUB_STEP_SUMMARY"

@@ -2,6 +2,7 @@
 // no GPU): command line, stdin token, JSON, the QML preference reader and the
 // control server's request rules, over real loopback sockets as well.
 #include "../../apps/veyra-headless/HeadlessControl.h"
+#include "veyra/RuntimePaths.h"
 
 #include <ws2tcpip.h>
 
@@ -83,6 +84,93 @@ int main() {
               "parent pid 0 refused");
         check(!parseArguments(std::vector<std::wstring>{L"--session", L"0123456789abcdef", L"--control-port"}, a = {}, error),
               "switch without value refused");
+    }
+    // --- --runtime-root ------------------------------------------------------
+    {
+        Arguments a;
+        std::string error;
+        const auto withRoot = [&](const std::wstring& root) {
+            return parseArguments(std::vector<std::wstring>{L"--session", L"0123456789abcdef", L"--control-port", L"0", L"--runtime-root", root}, a = {}, error);
+        };
+        check(withRoot(L"C:\\Users\\x y\\Apps\\Veyra\\versions\\2.2.5-0123456789ab") &&
+                  a.runtimeRoot == L"C:\\Users\\x y\\Apps\\Veyra\\versions\\2.2.5-0123456789ab",
+              "runtime root parses");
+        check(withRoot(L"d:/Veyra/versions/2.2.5/") && a.runtimeRoot == L"d:\\Veyra\\versions\\2.2.5\\",
+              "forward slashes and a trailing slash are accepted and made Windows-style");
+        check(parseArguments(std::vector<std::wstring>{L"--session", L"0123456789abcdef", L"--control-port", L"0"}, a = {}, error) && a.runtimeRoot.empty(),
+              "runtime root is optional");
+        const std::vector<std::wstring> bad{L"", L"Veyra\\versions\\2.2.5", L"\\Veyra", L"\\\\server\\share\\Veyra",
+                                            L"\\\\?\\C:\\Veyra", L"\\\\.\\C:\\Veyra", L"C:Veyra", L"C:\\Veyra\\..\\Windows",
+                                            L"C:\\Veyra\\.\\x", L"C:\\Veyra\\x:stream", L"C:\\Veyra\\\\x", L"C:\\Veyra.\\x",
+                                            L"C:\\Veyra \\x", L"C:\\Veyra\\NUL", L"C:\\Veyra\\com1.txt", L"C:\\Veyra\\a*b",
+                                            L"C:\\Veyra\\a\nb", L"C:\\" + std::wstring(1100, L'a')};
+        for (const auto& root : bad) check(!withRoot(root), "runtime root refused: " + utf8(root.substr(0, 40)));
+        check(withRoot(L"C:\\Veyra\\CONSOLE") && withRoot(L"C:\\Veyra\\com10"), "names that only start like a device are folders");
+        check(!parseArguments(std::vector<std::wstring>{L"--session", L"0123456789abcdef", L"--control-port", L"0", L"--runtime-root", L"C:\\a",
+                                                        L"--runtime-root", L"C:\\b"}, a = {}, error),
+              "runtime root given twice refused");
+    }
+    // --- vendor runtimes in a Veyra version folder ----------------------------
+    {
+        namespace fs = std::filesystem;
+        const auto root = fs::temp_directory_path() / (L"veyra-runtime-test-" + std::to_wstring(GetCurrentProcessId()));
+        std::error_code ec;
+        fs::remove_all(root, ec);
+        const auto touch = [](const fs::path& file) {
+            fs::create_directories(file.parent_path());
+            std::ofstream(file, std::ios::binary) << "x";
+        };
+        const auto version = root / L"install" / L"versions" / L"2.2.5-0123456789ab";
+        const auto rt = version / L"runtime" / L"experimental";
+        const auto data = version / L"runtime_local";
+        fs::create_directories(version);
+        auto found = findVendorRuntimes(rt, data);
+        check(!found.any() && missingRuntimeNames(found) == "NVIDIA, AMD, Intel", "an empty folder offers no runtime");
+        touch(rt / L"nvngx_vsr.dll");
+        check(!findVendorRuntimes(rt, data).nvidia, "NGX DLLs without config\\ngx-local.json do not count");
+        touch(version / L"runtime" / L"config" / L"ngx-local.json");
+        found = findVendorRuntimes(rt, data);
+        check(found.nvidia && !found.amd && !found.intel && missingRuntimeNames(found) == "AMD, Intel", "NVIDIA runtime found");
+        touch(data / L"amd" / L"fidelityfx" / L"amd_fidelityfx_loader_dx12.dll");
+        touch(data / L"intel" / L"experimental" / L"libxess_fg.dll");
+        found = findVendorRuntimes(rt, data);
+        check(found.nvidia && found.amd && found.intel && missingRuntimeNames(found).empty(), "AMD and Intel runtimes found");
+        fs::create_directories(data / L"amd" / L"fidelityfx" / L"x");
+        fs::remove(data / L"amd" / L"fidelityfx" / L"amd_fidelityfx_loader_dx12.dll");
+        fs::create_directories(data / L"amd" / L"fidelityfx" / L"amd_fidelityfx_loader_dx12.dll");
+        check(!findVendorRuntimes(rt, data).amd, "a folder named like the DLL does not count");
+        const auto loose = root / L"loose";
+        touch(loose / L"runtime_local" / L"nvidia" / L"nvngx_dlss.dll");
+        touch(loose / L"runtime_local" / L"config" / L"ngx-local.json");
+        check(findVendorRuntimes(loose / L"runtime_local" / L"nvidia", loose / L"runtime_local").nvidia, "the runtime_local\\nvidia layout counts too");
+        check(!findVendorRuntimes({}, {}).any(), "no folders: nothing found");
+
+        // RuntimePaths with a runtime root: resolved as if the exe were in that folder.
+        const auto exeLogs = veyra::runtime::logsDirectory();
+        const auto exeRuntime = veyra::runtime::localRuntimeDirectory();
+        const auto exeUser = veyra::runtime::userDataDirectory();
+        const auto exeShaders = veyra::runtime::shaderDirectory();
+        check(veyra::runtime::runtimeRoot().empty(), "no runtime root by default");
+        { std::ofstream(root / L"install" / L"portable-package.txt", std::ios::binary) << "VEYRA_PORTABLE_V1\nNVIDIA\n"; }
+        veyra::runtime::setRuntimeRoot(version);
+        check(veyra::runtime::runtimeRoot() == version && veyra::runtime::applicationRoot() == version, "application root is the version folder");
+        check(veyra::runtime::localRuntimeDirectory() == version / L"runtime" / L"experimental", "NGX runtimes from <version>\\runtime\\experimental");
+        check(veyra::runtime::localDataDirectory() == version / L"runtime_local", "FidelityFX/XeSS from <version>\\runtime_local");
+        check(veyra::runtime::userDataDirectory() == root / L"install" / L"runtime_local", "the managed install's profile root, as the Veyra window uses");
+        check(veyra::runtime::logsDirectory() == exeLogs, "logs stay with the executable (nothing written into the install)");
+        check(veyra::runtime::shaderDirectory() == exeShaders || !fs::exists(exeShaders),
+              "shaders still come from next to the executable when it has them");
+        found = findVendorRuntimes(veyra::runtime::localRuntimeDirectory(), veyra::runtime::localDataDirectory());
+        check(found.nvidia && found.intel && !found.amd, "the headless check sees the version folder's runtimes");
+        veyra::runtime::setRuntimeRoot(loose);
+        check(veyra::runtime::applicationRoot() == loose && veyra::runtime::localRuntimeDirectory() == loose / L"runtime_local" / L"nvidia" &&
+                  veyra::runtime::userDataDirectory() == loose / L"runtime_local",
+              "an unmanaged folder without runtime\\ uses runtime_local\\nvidia");
+        veyra::runtime::setRuntimeRoot({});
+        check(veyra::runtime::runtimeRoot().empty() && veyra::runtime::localRuntimeDirectory() == exeRuntime &&
+                  veyra::runtime::userDataDirectory() == exeUser && veyra::runtime::logsDirectory() == exeLogs,
+              "an empty runtime root restores the executable's paths");
+        fs::remove_all(root, ec);
     }
     // --- token ---------------------------------------------------------------
     {

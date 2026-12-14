@@ -4,6 +4,14 @@
 // (SharedTextureOutput.h, session named on the command line).
 //
 //   veyra-headless.exe --session <16hex> --control-port <port|0> [--data-dir <dir>] [--parent-pid <pid>]
+//                      [--runtime-root <Veyra version folder>]
+//
+// --runtime-root names the user's installed Veyra version folder; the NVIDIA (NGX),
+// AMD (FidelityFX), Intel (XeSS) and other vendor runtimes are loaded from there, laid
+// out as that folder lays them out (runtime::setRuntimeRoot). None is shipped with this
+// exe. Without it, or when the folder has none of them, the status is error /
+// runtime_missing ("Install Veyra to use this.") and starts are refused; nothing is
+// downloaded.
 //
 // The token is one line on stdin. The ready line {"ready":true,"port":<p>} goes to
 // stdout, which is then closed; logs go to <dataDir>\headless.log (never the token).
@@ -65,6 +73,7 @@ constexpr UINT_PTR kTickTimer = 1;
 constexpr wchar_t kReplayDeviceId[] = L"test-replay";
 constexpr wchar_t kReplayDeviceName[] = L"Test pattern (file replay)";
 constexpr char kBusyText[] = "Veyra's window is open. Close it to use Veyra inside CertiFried Studio.";
+constexpr char kInstallText[] = "Install Veyra to use this.";
 constexpr auto kExitBudget = std::chrono::milliseconds(1800); // the app's limit is 2 s
 constexpr uint64_t kDeviceCacheMs = 5000;
 
@@ -282,6 +291,7 @@ public:
     bool initialize(std::string& error) {
         if (!replayFile_.empty()) log::warn("headless", "test build: file replay replaces capture devices");
         loadSettings();
+        const bool runtimes = checkRuntimes();
         std::wstring sharedError;
         if (!engine_.setSharedOutput(true, session_, sharedError)) {
             error = utf8(sharedError);
@@ -291,7 +301,7 @@ public:
         log::info("headless", std::format("qml preferences readable={} autoResume={} lastSource={}", qml.readable, qml.autoResume, qml.lastSourceKind));
         publish();
         startDeviceRefresh();
-        if (qml.autoResume && qml.lastSourceKind == "capture") {
+        if (runtimes && qml.autoResume && qml.lastSourceKind == "capture") {
             log::info("headless", "automatically resuming the last capture session");
             requestStartInBackground({});
         }
@@ -607,6 +617,7 @@ private:
     // Main thread: /start. The busy check and the preset are immediate; the device
     // is prepared in the background and the answer is 202 with state "starting".
     HttpResponse startRequest(const std::wstring& device, const std::wstring& preset) {
+        if (!checkRuntimes()) return refuseWithoutRuntimes();
         if (veyraWindowOpen(dataDir_)) return busy(device);
         reloadForStart();
         if (!preset.empty()) {
@@ -648,6 +659,10 @@ private:
     // The device is prepared on a background thread; only the newest start, not
     // stopped since, may open it.
     void requestStartInBackground(std::wstring device) {
+        if (!checkRuntimes()) {
+            refuseWithoutRuntimes();
+            return;
+        }
         if (veyraWindowOpen(dataDir_)) {
             busy(device);
             return;
@@ -746,11 +761,48 @@ private:
         phase_ = engine_.idle() ? Phase::Idle : Phase::Stopping;
         message_.clear();
         errorCode_.clear();
+        if (phase_ == Phase::Idle) checkRuntimes(); // a missing install stays reported
         publish();
         return {200, statusBody()};
     }
 
+    // Main thread: the vendor runtimes of the Veyra install named by --runtime-root
+    // (checked again at every start, so installing Veyra later is seen). None at all:
+    // nothing can be enhanced, so the state is error / runtime_missing and starts are
+    // refused. Only file presence is checked; nothing is loaded or downloaded here.
+    bool checkRuntimes() {
+        headless::VendorRuntimes found;
+        if (!runtime::runtimeRoot().empty())
+            found = headless::findVendorRuntimes(runtime::localRuntimeDirectory(), runtime::localDataDirectory());
+        const auto missing = headless::missingRuntimeNames(found);
+        if (!runtimesChecked_ || missing != runtimesMissing_)
+            log::info("headless", std::format("vendor runtimes: root={} nvidia={} amd={} intel={}",
+                                              runtime::runtimeRoot().empty() ? "none" : "given", found.nvidia, found.amd, found.intel));
+        runtimesChecked_ = true;
+        runtimesMissing_ = missing;
+        if (found.any()) {
+            if (phase_ == Phase::Failed && errorCode_ == "runtime_missing") {
+                phase_ = Phase::Idle;
+                errorCode_.clear();
+                message_.clear();
+            }
+            return true;
+        }
+        ++startGeneration_; // nothing being prepared may open the device
+        queuedStart_.reset();
+        pending_.reset();
+        fail("runtime_missing", kInstallText);
+        return false;
+    }
+    HttpResponse refuseWithoutRuntimes() {
+        publish();
+        return failure(409, "runtime_missing", kInstallText);
+    }
+
     void fail(std::string code, std::string message) {
+        // A runtime family absent from the install is the likely reason an effect failed.
+        if ((code == "engine_failed" || code == "source_failed") && !runtimesMissing_.empty())
+            message += " (not in the Veyra install: " + runtimesMissing_ + " runtimes)";
         log::warn("headless", "failed: " + code + ": " + message);
         phase_ = Phase::Failed;
         errorCode_ = std::move(code);
@@ -780,7 +832,10 @@ private:
         case Phase::Stopping:
         case Phase::Idle: text = message_.empty() ? "Veyra is stopped." : message_; break;
         case Phase::Busy: status = engine::kSharedFrameDeviceBusy; text = kBusyText; break;
-        case Phase::Failed: status = engine::kSharedFrameError; text = "Veyra could not start: " + message_; break;
+        case Phase::Failed:
+            status = engine::kSharedFrameError;
+            text = errorCode_ == "runtime_missing" ? message_ : "Veyra could not start: " + message_;
+            break;
         }
         if (status != headerStatus_ || text != headerText_) {
             engine_.setSharedOutputStatus(status, text);
@@ -820,6 +875,8 @@ private:
     bool resolverBusy_ = false;          // one start preparation in flight at most
     std::optional<QueuedStart> queuedStart_;
     std::string errorCode_;              // machine-readable reason for /status
+    bool runtimesChecked_ = false;
+    std::string runtimesMissing_;        // vendor runtime families not in the install ("NVIDIA, AMD")
     uint64_t opened_ = 0;
     std::wstring device_, currentPreset_;
     std::string message_, statusText_, headerText_;
@@ -916,6 +973,11 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
         return 2;
     }
     applyTestAdapterSwitch();
+    // Before anything resolves a runtime path. A folder that is not there is not used
+    // (the status then says to install Veyra; nothing is created in it).
+    std::error_code rootError;
+    const bool runtimeRootUsable = !arguments.runtimeRoot.empty() && std::filesystem::is_directory(arguments.runtimeRoot, rootError);
+    if (runtimeRootUsable) runtime::setRuntimeRoot(arguments.runtimeRoot);
     const auto dataDir = arguments.dataDir.empty() ? runtime::userDataDirectory() / L"user-data-2.0.0" : arguments.dataDir;
     std::error_code ec;
     std::filesystem::create_directories(dataDir, ec);
@@ -923,8 +985,10 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
     Logger::instance().startAsync();
     Logger::instance().setRotation(16ull << 20, 64ull << 20);
     Logger::instance().openFile((dataDir / L"headless.log").wstring(), true);
-    log::info("headless", std::format("start pid={} session={} requestedPort={} parent={}", GetCurrentProcessId(), utf8(arguments.session),
-                                      arguments.controlPort, arguments.parentPid));
+    log::info("headless", std::format("start pid={} session={} requestedPort={} parent={} runtimeRoot={}", GetCurrentProcessId(),
+                                      utf8(arguments.session), arguments.controlPort, arguments.parentPid,
+                                      arguments.runtimeRoot.empty() ? std::string("none") : runtimeRootUsable ? utf8(arguments.runtimeRoot.wstring())
+                                                                                                    : "not a folder: " + utf8(arguments.runtimeRoot.wstring())));
 
     WNDCLASSEXW wc{sizeof(wc)};
     wc.lpfnWndProc = windowProc;

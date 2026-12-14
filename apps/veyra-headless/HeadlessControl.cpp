@@ -9,6 +9,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <cwctype>
 #include <fstream>
 #include <iterator>
 
@@ -317,9 +318,40 @@ bool validSession(std::wstring_view session) {
     return session.size() == 16 && std::all_of(session.begin(), session.end(), isHex);
 }
 
+// CON, PRN, AUX, NUL, COM1-9, LPT1-9, with or without an extension: Windows devices, not folders.
+static bool reservedDeviceName(std::wstring_view part) {
+    std::wstring stem(part.substr(0, part.find(L'.')));
+    while (!stem.empty() && stem.back() == L' ') stem.pop_back();
+    for (auto& c : stem) c = wchar_t(towupper(c));
+    if (stem == L"CON" || stem == L"PRN" || stem == L"AUX" || stem == L"NUL") return true;
+    return stem.size() == 4 && (stem.starts_with(L"COM") || stem.starts_with(L"LPT")) && stem[3] >= L'1' && stem[3] <= L'9';
+}
+
+bool validRuntimeRoot(std::wstring_view path) {
+    if (path.size() < 3 || path.size() > 1024) return false;
+    const wchar_t drive = path[0];
+    if (!((drive >= L'A' && drive <= L'Z') || (drive >= L'a' && drive <= L'z')) || path[1] != L':' || (path[2] != L'\\' && path[2] != L'/'))
+        return false;
+    std::wstring_view rest = path.substr(3);
+    while (!rest.empty()) {
+        const auto end = rest.find_first_of(L"\\/");
+        const auto part = rest.substr(0, end);
+        rest = end == std::wstring_view::npos ? std::wstring_view{} : rest.substr(end + 1);
+        if (part.empty()) {
+            if (rest.empty()) break; // one trailing separator
+            return false;            // "\\" inside the path
+        }
+        if (part == L"." || part == L".." || part.back() == L'.' || part.back() == L' ') return false;
+        if (reservedDeviceName(part)) return false;
+        for (const wchar_t c : part)
+            if (c < 0x20 || c == L':' || c == L'*' || c == L'?' || c == L'"' || c == L'<' || c == L'>' || c == L'|') return false;
+    }
+    return true;
+}
+
 bool parseArguments(std::span<const std::wstring> args, Arguments& out, std::string& error) {
     out = {};
-    bool session = false, port = false, dataDir = false, parent = false;
+    bool session = false, port = false, dataDir = false, parent = false, runtimeRoot = false;
     for (size_t i = 0; i < args.size(); ++i) {
         const auto& name = args[i];
         if (i + 1 >= args.size()) { error = "missing value for " + utf8(name); return false; }
@@ -341,6 +373,10 @@ bool parseArguments(std::span<const std::wstring> args, Arguments& out, std::str
                 return false;
             }
             parent = true;
+        } else if (name == L"--runtime-root") {
+            if (runtimeRoot || !validRuntimeRoot(value)) { error = "--runtime-root needs a local absolute folder (X:\\...)"; return false; }
+            out.runtimeRoot = std::filesystem::path(value).lexically_normal().make_preferred();
+            runtimeRoot = true;
         } else {
             error = "unknown option " + utf8(name);
             return false;
@@ -349,6 +385,37 @@ bool parseArguments(std::span<const std::wstring> args, Arguments& out, std::str
     if (!session) { error = "--session is required"; return false; }
     if (!port) { error = "--control-port is required"; return false; }
     return true;
+}
+
+// --- vendor runtimes ------------------------------------------------------------
+VendorRuntimes findVendorRuntimes(const std::filesystem::path& runtimeDir, const std::filesystem::path& dataDir) {
+    const auto file = [](const std::filesystem::path& p) {
+        std::error_code ec;
+        return std::filesystem::is_regular_file(p, ec);
+    };
+    VendorRuntimes found;
+    if (!runtimeDir.empty() && file(runtimeDir.parent_path() / L"config" / L"ngx-local.json")) {
+        for (const auto* dll : {L"nvngx_vsr.dll", L"nvngx_dlss.dll", L"nvngx_dlssg.dll", L"nvngx_truehdr.dll",
+                                L"nr-ampere\\nvngx_dlssnr.dll", L"nr-original\\nvngx_dlssnr.dll"})
+            if (file(runtimeDir / dll)) found.nvidia = true;
+    }
+    if (!dataDir.empty()) {
+        found.amd = file(dataDir / L"amd" / L"fidelityfx" / L"amd_fidelityfx_loader_dx12.dll");
+        found.intel = file(dataDir / L"intel" / L"experimental" / L"libxess.dll") ||
+                      file(dataDir / L"intel" / L"experimental" / L"libxess_fg.dll");
+    }
+    return found;
+}
+
+std::string missingRuntimeNames(const VendorRuntimes& found) {
+    std::string out;
+    const auto add = [&](bool present, const char* name) {
+        if (!present) out += (out.empty() ? "" : ", ") + std::string(name);
+    };
+    add(found.nvidia, "NVIDIA");
+    add(found.amd, "AMD");
+    add(found.intel, "Intel");
+    return out;
 }
 
 // --- token ------------------------------------------------------------------

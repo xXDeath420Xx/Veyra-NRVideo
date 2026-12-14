@@ -35,14 +35,35 @@ namespace veyra::headless {
 
 // --- command line -----------------------------------------------------------
 // veyra-headless.exe --session <16hex> --control-port <0..65535> [--data-dir <dir>] [--parent-pid <pid>]
+//                    [--runtime-root <Veyra version folder>]
 struct Arguments {
-    std::wstring session;           // 16 hex digits: names the shared-output objects
-    uint16_t controlPort = 0;       // 0: any free port, reported on the ready line
-    std::filesystem::path dataDir;  // empty: Veyra's own profile folder
-    DWORD parentPid = 0;            // 0: no parent to follow
+    std::wstring session;               // 16 hex digits: names the shared-output objects
+    uint16_t controlPort = 0;           // 0: any free port, reported on the ready line
+    std::filesystem::path dataDir;      // empty: Veyra's own profile folder
+    DWORD parentPid = 0;                // 0: no parent to follow
+    std::filesystem::path runtimeRoot;  // empty: none given (nothing can be enhanced)
 };
 bool validSession(std::wstring_view session);
+// --runtime-root: a local absolute path "X:\..." (either slash), at most 1024 characters, no
+// "." or ".." part, no other ":" (alternate data streams), no UNC or "\\?\" / "\\.\" form, no
+// control characters, no part ending in a dot or a space. Vendor DLLs are loaded from it.
+bool validRuntimeRoot(std::wstring_view path);
 bool parseArguments(std::span<const std::wstring> args, Arguments& out, std::string& error);
+
+// --- vendor runtimes ----------------------------------------------------------
+// Which vendor runtime families a Veyra install offers, in the layout of its version
+// folder (runtime::localRuntimeDirectory() and runtime::localDataDirectory() under
+// --runtime-root). Only file presence; nothing is loaded.
+//   NVIDIA: <runtimeDir>\..\config\ngx-local.json and an NGX feature DLL in <runtimeDir>
+//   AMD:    <dataDir>\amd\fidelityfx\amd_fidelityfx_loader_dx12.dll
+//   Intel:  <dataDir>\intel\experimental\libxess.dll or libxess_fg.dll
+struct VendorRuntimes {
+    bool nvidia = false, amd = false, intel = false;
+    bool any() const { return nvidia || amd || intel; }
+};
+VendorRuntimes findVendorRuntimes(const std::filesystem::path& runtimeDir, const std::filesystem::path& dataDir);
+// "NVIDIA, Intel" for the families that are absent; empty when all are present.
+std::string missingRuntimeNames(const VendorRuntimes& found);
 
 // --- token ------------------------------------------------------------------
 // One line on stdin ("\n" or "\r\n"). 16..256 characters of [A-Za-z0-9-_.~+/=].

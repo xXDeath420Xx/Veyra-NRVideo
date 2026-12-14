@@ -13,15 +13,42 @@ std::filesystem::path executableDirectory()
     return std::filesystem::path(path).parent_path();
 }
 
-const std::filesystem::path& managedRoot()
+const std::filesystem::path& executableManagedRoot()
 {
     static const auto root = portable::rootFromVersionDirectory(executableDirectory());
     return root;
 }
+
+// CertiFried build: setRuntimeRoot(). Written once at start-up, before other threads.
+struct RuntimeRootOverride {
+    std::filesystem::path root;     // the version folder used instead of the executable's
+    std::filesystem::path managed;  // its managed install root, or empty
+};
+RuntimeRootOverride& runtimeRootOverride()
+{
+    static RuntimeRootOverride value;
+    return value;
 }
+
+const std::filesystem::path& managedRoot()
+{
+    const auto& o = runtimeRootOverride();
+    return o.root.empty() ? executableManagedRoot() : o.managed;
+}
+}
+
+void setRuntimeRoot(std::filesystem::path root)
+{
+    auto& o = runtimeRootOverride();
+    o.managed = root.empty() ? std::filesystem::path{} : portable::rootFromVersionDirectory(root);
+    o.root = std::move(root);
+}
+
+std::filesystem::path runtimeRoot() { return runtimeRootOverride().root; }
 
 std::filesystem::path applicationRoot()
 {
+    if (const auto& o = runtimeRootOverride(); !o.root.empty()) return o.root;
     auto candidate = executableDirectory();
     if (!managedRoot().empty()) return candidate;
     for (unsigned depth = 0; depth != 6; ++depth) {
@@ -50,6 +77,9 @@ std::filesystem::path userDataDirectory() {
     return root.empty() ? localDataDirectory() : root / "runtime_local";
 }
 std::filesystem::path logsDirectory() {
+    // CertiFried build: with a runtime root, logs stay with the executable (nothing is
+    // written into the Veyra install).
+    if (!runtimeRootOverride().root.empty()) return executableDirectory() / "logs";
     const auto& root = managedRoot();
     return (root.empty() ? applicationRoot() : root) / "logs";
 }

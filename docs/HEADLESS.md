@@ -28,9 +28,11 @@ veyra-headless.exe --session <16 hex> --control-port <0..65535> [--data-dir <fol
   - Magewell `runtime\magewell\`, RIFE `runtime\rife\`, face models `runtime\models\`.
 
   It must be a local absolute folder (`X:\...`, not a drive root; no UNC, `\\?\`, `.`/`..` parts, `:` streams or
-  device names), else the ready line reports an error and the exit code is 2. A trailing separator is dropped. Shaders still come from `shaders\` next to the executable, and
-  logs stay with the executable: nothing is written into the install. A folder that does not exist is not used (and
-  not created). **Without `--runtime-root`, or when the folder has none of the NVIDIA, AMD and Intel runtimes, the
+  device names), else the ready line reports an error and the exit code is 2. A trailing separator is dropped. Shaders still come from `shaders\` next to the executable.
+  Nothing is written into the runtime root (the install's version folder). Since v2.2.5 one place inside the install,
+  beside the data folder, is written: NVIDIA NGX's cache, `<install>\runtime_local\cache\ngx` (the data folder's parent
+  `cache\ngx`, created at the first NGX start; upstream `NgxCoreHost` passes it to NGX as its application data path).
+  A folder that does not exist is not used (and not created). **Without `--runtime-root`, or when the folder has none of the NVIDIA, AMD and Intel runtimes, the
   state is `error` with `errorCode` `runtime_missing` and `statusText` "Install Veyra to use this."**; `/start` answers
   **409** `runtime_missing`, autoResume does not start, and nothing is downloaded. The runtimes are checked again at
   every start, so installing Veyra later is seen without a restart. When only some families are missing, starts run;
@@ -137,7 +139,9 @@ Veyra's own files in the data folder, so the Veyra window and the headless mode 
 - **Reads:** `presets.v1` (read only), `chain-session.v1`, `capture-preferences.v1`, `ui-session.v1`, and only
   `lastSource` / `autoResume` from `qml-preferences.v1.json` (read only).
 - **Writes:** a successful start updates `capture-preferences.v1` and `ui-session.v1`. A preset updates
-  `chain-session.v1`. A file that cannot be read or parsed is never overwritten.
+  `chain-session.v1`. A file that cannot be read or parsed is never overwritten. The log is `headless.log` in the data
+  folder. Outside the data folder, only NVIDIA NGX's cache is written, in `<data folder>\..\cache\ngx` (v2.2.5's
+  `NgxCoreHost`; for the app, `<install>\runtime_local\cache\ngx`).
 - **While the Veyra window holds the profile:** nothing is written, and the older preset stores are not migrated.
 - **autoResume:** with `autoResume` true and a capture `lastSource`, the remembered capture starts at launch.
 - **Display:** the preview is forced to SDR (display only; the saved effects keep their HDR choices).

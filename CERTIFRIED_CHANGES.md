@@ -82,3 +82,7 @@ THIRD_PARTY_NOTICES.md).
   `veyra-headless.exe` (and its test build) reserve the same 8 MiB stack as `veyra_qml_ui` (v2.2.5's engine thread
   overflowed the 1 MiB default at the first session). Files: `CERTIFRIED_BASE`, `apps/veyra-headless/main.cpp`,
   `tests/unit/SharedTextureOutputTests.cpp`, `CMakeLists.txt`, `CERTIFRIED_CHANGES.md`.
+- 2026-12-14 (documentation): upstream v2.2.5's `NgxCoreHost` keeps NVIDIA NGX's cache in the data folder's parent,
+  `cache\ngx` (for the app, `<install>\runtime_local\cache\ngx`). `docs/HEADLESS.md` now says so: nothing is written
+  under `--runtime-root`, and that cache is the one place in the install outside the data folder that headless writes.
+  No code change. Files: `docs/HEADLESS.md`, `CERTIFRIED_CHANGES.md`.

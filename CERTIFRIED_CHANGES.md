@@ -86,3 +86,10 @@ THIRD_PARTY_NOTICES.md).
   `cache\ngx` (for the app, `<install>\runtime_local\cache\ngx`). `docs/HEADLESS.md` now says so: nothing is written
   under `--runtime-root`, and that cache is the one place in the install outside the data folder that headless writes.
   No code change. Files: `docs/HEADLESS.md`, `CERTIFRIED_CHANGES.md`.
+- 2026-12-30: `GET /devices` of `veyra-headless` no longer opens the devices it lists. CertiFried Studio asks for the
+  list about every ten seconds, and `deviceDetails()` bound every video device's DirectShow filter to learn whether it has
+  sound, which the list does not use. NVIDIA Broadcast's virtual camera leaves a 97,200 KB mapping in the process each
+  time it is opened: after seven days that was 5,983 GB of address space and 11 GB of page tables, and Windows needed
+  many minutes to take the process down, with its files locked. The new `CaptureCardSource::videoDeviceNames()` reads name
+  and path only. Files: `include/veyra/source/CaptureCardSource.h`, `src/source/CaptureCardSource.cpp`,
+  `apps/veyra-headless/main.cpp`, `CERTIFRIED_CHANGES.md`.

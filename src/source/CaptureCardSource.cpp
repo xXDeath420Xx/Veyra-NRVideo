@@ -1513,6 +1513,17 @@ std::vector<CaptureDevice> CaptureCardSource::deviceDetails(bool audio,bool incl
     if(audio)for(auto& endpoint:WasapiAudioInput::devices())result.push_back({std::move(endpoint.name),std::move(endpoint.id),false,true});
     return result;
 }
+std::vector<CaptureDevice> CaptureCardSource::videoDeviceNames(){
+    std::vector<CaptureDevice> result;
+    for(auto& moniker:monikers(false)){
+        CaptureDevice device;device.name=propertyString(moniker.Get(),L"FriendlyName");
+        if(device.name.empty())device.name=L"Unknown capture device";
+        device.path=monikerPath(moniker.Get());
+        result.push_back(std::move(device));
+    }
+    for(auto& device:decklink::devices())result.push_back({std::move(device.name),std::move(device.path),true,false});
+    return result;
+}
 std::vector<unsigned> CaptureCardSource::probeSurroundPcmLayouts(std::wstring_view devicePath,bool audio){
     if(devicePath.empty()||(!audio&&decklink::isPath(devicePath)))return {};
     ComPtr<IBaseFilter> filter;

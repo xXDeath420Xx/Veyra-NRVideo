@@ -59,6 +59,10 @@ class CaptureCardSource final:public IFrameSource {
 public:
     CaptureCardSource();~CaptureCardSource()override;
     static std::vector<CaptureDevice> deviceDetails(bool audio=false, bool includePcmLayouts=false);
+    // CertiFried build: name and path of the video devices, without opening one. For a list that is asked for again and
+    // again: opening a device loads its driver's filter into this process, and some never give back what they take
+    // (NVIDIA Broadcast's camera leaves a 95 MB mapping behind each time). hasEmbeddedAudio is not filled in.
+    static std::vector<CaptureDevice> videoDeviceNames();
     // Lazily probes 5.1/7.1 surround PCM channel layouts for one selected DirectShow device.
     static std::vector<unsigned> probeSurroundPcmLayouts(std::wstring_view devicePath, bool audio);
     static std::vector<std::wstring> devices(bool audio=false);

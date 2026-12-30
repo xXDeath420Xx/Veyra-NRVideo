@@ -273,7 +273,7 @@ void refreshDevices(std::shared_ptr<DeviceCache> cache, std::wstring replayFile)
         devices.emplace_back(kReplayDeviceId, kReplayDeviceName);
     } else {
         ComScope com;
-        for (auto& d : source::CaptureCardSource::deviceDetails()) devices.emplace_back(std::move(d.path), std::move(d.name));
+        for (auto& d : source::CaptureCardSource::videoDeviceNames()) devices.emplace_back(std::move(d.path), std::move(d.name));
     }
     std::lock_guard lock(cache->mutex);
     cache->devices = std::move(devices);
